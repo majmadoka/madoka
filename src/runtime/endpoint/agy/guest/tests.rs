@@ -9,6 +9,7 @@ fn test_tools() -> RuntimeToolPaths {
         biliscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/biliscope"),
         htmlscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/htmlscope"),
         xhsscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/xhsscope"),
+        xscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/xscope"),
         linuxdoscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/linuxdoscope"),
         guest_skills_dir: None,
         net_recover_bin: std::path::PathBuf::from("/opt/madoka/scripts/runtime/agy-net-recover.py"),
@@ -127,6 +128,13 @@ fn guest_scoped_settings_lock_command_regex_to_scope_and_dir() {
     );
     assert!(
         allow.contains(&expected_xhs_rule.as_str()),
+        "allow rules were: {allow:?}"
+    );
+    let expected_x_rule = format!(
+        "command(regex:^/opt/madoka/scripts/core/xscope --media-dir /tmp/madoka-media/turn-99 (info|download){SAFE_GUEST_CMD_ARGS_RE})"
+    );
+    assert!(
+        allow.contains(&expected_x_rule.as_str()),
         "allow rules were: {allow:?}"
     );
     let expected_linuxdo_rule = format!(
@@ -385,6 +393,11 @@ fn guest_scoped_settings_allow_guest_skills_dir_and_content_scopes_while_denying
         allow
             .iter()
             .any(|r| r.contains("xhsscope") && r.contains("(info|download)"))
+    );
+    assert!(
+        allow
+            .iter()
+            .any(|r| r.contains("xscope") && r.contains("(info|download)"))
     );
     assert!(
         allow

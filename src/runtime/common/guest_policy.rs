@@ -131,6 +131,17 @@ impl GuestPolicy {
             }
             if matches_scoped_prefix(
                 cmd,
+                &format!(
+                    "{} --media-dir {}",
+                    self.tools.xscope_bin.to_string_lossy(),
+                    media_str
+                ),
+                &["info", "download"],
+            ) {
+                return true;
+            }
+            if matches_scoped_prefix(
+                cmd,
                 &format!("{} feed", self.tools.linuxdoscope_bin.to_string_lossy()),
                 &[
                     "top", "latest", "develop", "resource", "gossip", "general", "welfare",
@@ -315,6 +326,7 @@ mod tests {
             biliscope_bin: PathBuf::from("/opt/madoka/scripts/core/biliscope"),
             htmlscope_bin: PathBuf::from("/opt/madoka/scripts/core/htmlscope"),
             xhsscope_bin: PathBuf::from("/opt/madoka/scripts/core/xhsscope"),
+            xscope_bin: PathBuf::from("/opt/madoka/scripts/core/xscope"),
             linuxdoscope_bin: PathBuf::from("/opt/madoka/scripts/core/linuxdoscope"),
             guest_skills_dir: None,
             net_recover_bin: PathBuf::from("/opt/madoka/scripts/runtime/agy-net-recover.py"),
@@ -358,6 +370,20 @@ mod tests {
             media.display()
         );
         assert!(policy.is_allowed_command(&ok_xhs_sq));
+        let ok_x_info = format!(
+            "/opt/madoka/scripts/core/xscope --media-dir {} info \"https://x.com/alice/status/1234567890?s=20&t=abc\"",
+            media.display()
+        );
+        assert!(policy.is_allowed_command(&ok_x_info));
+        let ok_x_dl = format!(
+            "/opt/madoka/scripts/core/xscope --media-dir {} download --index \"1-4\" \"https://x.com/alice/status/1234567890\"",
+            media.display()
+        );
+        assert!(policy.is_allowed_command(&ok_x_dl));
+        assert!(!policy.is_allowed_command(&format!(
+            "/opt/madoka/scripts/core/xscope --media-dir {} post \"hello\"",
+            media.display()
+        )));
         assert!(!policy.is_allowed_command(&format!(
             "/opt/madoka/scripts/core/xhsscope --media-dir {} info https://www.xiaohongshu.com/discovery/item/123?a=1&whoami",
             media.display()

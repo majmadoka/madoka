@@ -1902,6 +1902,10 @@ impl AppConfig {
         self.scripts_dir.join("core/xhsscope")
     }
 
+    pub fn xscope_bin(&self) -> PathBuf {
+        self.scripts_dir.join("core/xscope")
+    }
+
     pub fn linuxdoscope_bin(&self) -> PathBuf {
         self.scripts_dir.join("core/linuxdoscope")
     }
@@ -1985,6 +1989,7 @@ impl AppConfig {
             biliscope_bin: self.biliscope_bin(),
             htmlscope_bin: self.htmlscope_bin(),
             xhsscope_bin: self.xhsscope_bin(),
+            xscope_bin: self.xscope_bin(),
             linuxdoscope_bin: self.linuxdoscope_bin(),
             guest_skills_dir: None,
             net_recover_bin: self.agy_net_recover_bin(),

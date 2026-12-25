@@ -86,6 +86,7 @@ pub fn apply_runtime_env(cmd: &mut Command, cfg: &AppConfig, req: Option<&AgentR
         let tools = cfg.runtime_tool_paths();
         cmd.env("MADOKA_HTMLSCOPE_BIN", &tools.htmlscope_bin);
         cmd.env("MADOKA_XHSSCOPE_BIN", &tools.xhsscope_bin);
+        cmd.env("MADOKA_XSCOPE_BIN", &tools.xscope_bin);
         cmd.env("MADOKA_LINUXDOSCOPE_BIN", &tools.linuxdoscope_bin);
 
         if let Some(dir) = req.media_dir {

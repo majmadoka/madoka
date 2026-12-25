@@ -114,6 +114,7 @@ pub struct RuntimeToolPaths {
     pub biliscope_bin: PathBuf,
     pub htmlscope_bin: PathBuf,
     pub xhsscope_bin: PathBuf,
+    pub xscope_bin: PathBuf,
     pub linuxdoscope_bin: PathBuf,
     pub guest_skills_dir: Option<PathBuf>,
     pub net_recover_bin: PathBuf,

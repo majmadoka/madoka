@@ -31,6 +31,7 @@ WEBSCOPE_BIN = os.environ.get("MADOKA_WEBSCOPE_BIN", str(_SCRIPTS_ROOT / "core" 
 BILISCOPE_BIN = os.environ.get("MADOKA_BILISCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "biliscope"))
 HTMLSCOPE_BIN = os.environ.get("MADOKA_HTMLSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "htmlscope"))
 XHSSCOPE_BIN = os.environ.get("MADOKA_XHSSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "xhsscope"))
+XSCOPE_BIN = os.environ.get("MADOKA_XSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "xscope"))
 LINUXDOSCOPE_BIN = os.environ.get("MADOKA_LINUXDOSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "linuxdoscope"))
 
 ALLOWED_SKILL_DOC_EXTS = {".md", ".txt"}
@@ -166,6 +167,17 @@ def _is_allowed_command(
         if re.match(xhs_pat, cmd):
             return True
 
+        x_pat = (
+            r"^"
+            + re.escape(XSCOPE_BIN)
+            + r" --media-dir "
+            + re.escape(media_dir)
+            + r" (info|download)"
+            + _SAFE_ARGS_RE
+        )
+        if re.match(x_pat, cmd):
+            return True
+
         linuxdo_pat = (
             r"^"
             + re.escape(LINUXDOSCOPE_BIN)
@@ -207,6 +219,7 @@ def _available_tools_hint(scope: str, media_dir: str, repo_ids: List[str]) -> st
         parts.append(f"{WEBSCOPE_BIN} fetch <公网URL>（只读网页/公众号抓取）")
         parts.append(f"{BILISCOPE_BIN} --media-dir {media_dir} <video|frames|audio|search|user|user-videos|hot|rank>（B站只读查询、雪碧图抽帧看画面与音频收听）")
         parts.append(f"{XHSSCOPE_BIN} --media-dir {media_dir} <info|download> <小红书链接>（小红书零登录直连读正文与无水印图）")
+        parts.append(f"{XSCOPE_BIN} --media-dir {media_dir} <info|download> <X/Twitter链接>（X/Twitter零登录只读看推文与配图）")
         parts.append(f"{LINUXDOSCOPE_BIN} feed <top|latest|develop|resource|gossip|general|welfare>（LINUX DO 公开只读 RSS）")
         parts.append(f"{HTMLSCOPE_BIN} --media-dir {media_dir} render --file {media_dir}/work/<名称>.html（断网沙箱将HTML渲染成PNG）")
         parts.append("invoke_subagent(TypeName='image-generator')（原生生图）")

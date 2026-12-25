@@ -1,0 +1,822 @@
+#!/usr/bin/env python3
+"""Read-only, zero-login X (Twitter) tweet & image CLI wrapper for madoka Guest sessions.
+
+Exposes only public zero-login commands (`info`, `download`) backed by public FxTwitter JSON
+API (`api.fxtwitter.com`, with `api.vxtwitter.com` fallback). Never loads host cookies or
+`.env` files, never exposes write/auth subcommands, strictly allowlists X/Twitter tweet URLs
+and Twimg media hosts, verifies downloaded image magic bytes, and confines downloaded files
+to `<media-dir>/dl/x/` under `/tmp/madoka-media/` with per-turn caps.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+MEDIA_PARENT_REAL = os.path.realpath("/tmp/madoka-media")
+
+MAX_OUTPUT_CHARS = 12000
+MAX_DOWNLOAD_CALLS_PER_TURN = 2
+MAX_IMAGES_PER_CALL = 6
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_API_BYTES = 2 * 1024 * 1024
+MAX_REDIRECTS = 3
+API_TIMEOUT_SECS = 20
+IMAGE_TIMEOUT_SECS = 25
+
+USER_AGENT = "madoka-xscope/1.0 (+https://github.com/majmadoka/madoka)"
+
+ALLOWED_TWEET_HOSTS = (
+    "x.com",
+    "twitter.com",
+    "fxtwitter.com",
+    "vxtwitter.com",
+    "fixupx.com",
+    "fixvx.com",
+    "twittpr.com",
+)
+ALLOWED_MEDIA_HOSTS = (
+    "pbs.twimg.com",
+    "video.twimg.com",
+    "abs.twimg.com",
+)
+
+TWEET_URL_RE = re.compile(
+    r"https?://(?:(?:www|mobile|m)\.)?"
+    r"(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com|twittpr\.com)"
+    r"/(?:(?P<user>[A-Za-z0-9_]{1,32})|i/web)/status(?:es)?/(?P<id>\d{5,25})",
+    re.IGNORECASE,
+)
+BARE_ID_RE = re.compile(r"^\d{5,25}$")
+INDEX_TOKEN_RE = re.compile(r"^[0-9,\-\s]{1,32}$")
+
+
+def validate_media_dir(raw_dir: str) -> str:
+    if not raw_dir or not raw_dir.strip():
+        raise ValueError("--media-dir 不能为空")
+    real_dir = os.path.realpath(os.path.abspath(raw_dir))
+    if real_dir == MEDIA_PARENT_REAL or not real_dir.startswith(MEDIA_PARENT_REAL + os.sep):
+        raise ValueError("media-dir 必须位于 /tmp/madoka-media/ 的本轮子目录内")
+    if not os.path.isdir(real_dir):
+        raise ValueError(f"media-dir 不存在或不是目录: {raw_dir}")
+    return raw_dir.rstrip("/")
+
+
+def extract_and_validate_tweet_ref(raw_text: str) -> Tuple[str, str]:
+    """Return `(screen_name_or_i, tweet_id)` from an X/Twitter URL, share text, or bare ID."""
+    text = html.unescape(raw_text or "").replace("\\/", "/").strip()
+    if not text:
+        raise ValueError("缺少 X/Twitter 推文链接或推文 ID")
+    if len(text) > 2000:
+        raise ValueError("输入过长")
+    text = " ".join(text.replace("\x00", "").split())
+
+    if BARE_ID_RE.match(text):
+        return "i", text
+
+    m = TWEET_URL_RE.search(text)
+    if not m:
+        raise ValueError("仅支持公开的 X/Twitter 推文链接（x.com / twitter.com / fxtwitter.com / vxtwitter.com）或纯数字推文 ID")
+
+    # Re-verify parsed hostname explicitly to prevent any malformed URL tricks.
+    matched_url = m.group(0)
+    parsed = urllib.parse.urlparse(matched_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not any(
+        host == h or host.endswith("." + h) for h in ALLOWED_TWEET_HOSTS
+    ):
+        raise ValueError(f"不支持的域名: {host or 'unknown'}")
+
+    user = (m.group("user") or "i").strip() or "i"
+    tweet_id = m.group("id").strip()
+    return user, tweet_id
+
+
+def parse_and_cap_index(raw_index: Optional[str]) -> List[int]:
+    if not raw_index or not raw_index.strip():
+        return list(range(1, MAX_IMAGES_PER_CALL + 1))
+    s = raw_index.strip()
+    if not INDEX_TOKEN_RE.match(s):
+        raise ValueError("index 仅支持数字、逗号、空格或区间（如 '1-4' 或 '1 2 3'）")
+    out: List[int] = []
+    for part in re.split(r"[\s,]+", s):
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+            if lo <= 0 or hi <= 0 or lo > 50 or hi > 50:
+                raise ValueError("图片序号超出合理范围（1~50）")
+            for idx in range(min(lo, hi), max(lo, hi) + 1):
+                if idx not in out:
+                    out.append(idx)
+        else:
+            val = int(part)
+            if val <= 0 or val > 50:
+                raise ValueError("图片序号超出合理范围（1~50）")
+            if val not in out:
+                out.append(val)
+    if not out:
+        return list(range(1, MAX_IMAGES_PER_CALL + 1))
+    return out[:MAX_IMAGES_PER_CALL]
+
+
+def _is_allowed_media_url(raw_url: str) -> bool:
+    if not raw_url or any(ch in raw_url for ch in ("\r", "\n", "\x00")):
+        return False
+    parsed = urllib.parse.urlparse(raw_url.strip())
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return host in ALLOWED_MEDIA_HOSTS
+
+
+def _detect_image_ext(data: bytes) -> Optional[str]:
+    if len(data) < 12:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    return None
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _build_opener() -> urllib.request.OpenerDirector:
+    handlers: List[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+    proxy = (
+        os.environ.get("HTTPS_PROXY")
+        or os.environ.get("HTTP_PROXY")
+        or os.environ.get("https_proxy")
+        or os.environ.get("http_proxy")
+        or ""
+    ).strip()
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    else:
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers)
+
+
+def _decompress(body: bytes, content_encoding: str) -> bytes:
+    enc = (content_encoding or "").lower()
+    if not body:
+        return body
+    try:
+        if "gzip" in enc:
+            return gzip.decompress(body)
+        if "deflate" in enc:
+            try:
+                return zlib.decompress(body)
+            except zlib.error:
+                return zlib.decompress(body, -zlib.MAX_WBITS)
+    except Exception:
+        return body
+    return body
+
+
+def _http_get_allowlisted(
+    url: str,
+    allowed_hosts: Sequence[str],
+    timeout: int,
+    max_bytes: int,
+    accept: str,
+) -> Tuple[int, bytes, Dict[str, str]]:
+    opener = _build_opener()
+    cur = url
+    for _ in range(MAX_REDIRECTS + 1):
+        parsed = urllib.parse.urlparse(cur)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if parsed.scheme not in ("http", "https") or host not in allowed_hosts:
+            raise RuntimeError(f"拒绝访问非白名单域名: {host or 'unknown'}")
+        req = urllib.request.Request(
+            cur,
+            method="GET",
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": accept,
+                "Accept-Encoding": "gzip, deflate",
+            },
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                headers = {k.lower(): v for k, v in resp.headers.items()}
+                body = resp.read(max_bytes + 1)
+                if len(body) > max_bytes:
+                    raise RuntimeError(f"响应体超过大小上限 ({max_bytes} bytes)")
+                body = _decompress(body, headers.get("content-encoding", ""))
+                return status, body, headers
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                loc = e.headers.get("Location") if e.headers else None
+                if not loc:
+                    raise RuntimeError(f"HTTP {e.code} 缺少重定向地址") from e
+                cur = urllib.parse.urljoin(cur, loc.strip())
+                continue
+            headers = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
+            err_body = e.read(65536) if e.fp else b""
+            return e.code, _decompress(err_body, headers.get("content-encoding", "")), headers
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"网络请求失败: {e.reason}") from e
+    raise RuntimeError(f"重定向次数超过上限 ({MAX_REDIRECTS})")
+
+
+def _normalize_fx_tweet(t: Dict[str, Any]) -> Dict[str, Any]:
+    author = t.get("author") or {}
+    text = str(t.get("text") or "").strip()
+
+    # Extract X Article long-form content if present.
+    article = t.get("article")
+    article_title = ""
+    article_text = ""
+    if isinstance(article, dict):
+        article_title = str(article.get("title") or "").strip()
+        blocks = ((article.get("content") or {}).get("blocks") or []) if isinstance(article.get("content"), dict) else []
+        if blocks:
+            parts = [str(b.get("text") or "").strip() for b in blocks if isinstance(b, dict) and str(b.get("text") or "").strip()]
+            article_text = "\n\n".join(parts)
+        elif article.get("preview_text"):
+            article_text = str(article.get("preview_text") or "").strip()
+
+    media_items: List[Dict[str, Any]] = []
+    media = t.get("media") or {}
+    all_media = media.get("all") or []
+    if not all_media:
+        all_media = list(media.get("photos") or []) + list(media.get("videos") or [])
+    for m in all_media:
+        if not isinstance(m, dict):
+            continue
+        mtype = str(m.get("type") or "photo").lower()
+        img_url = ""
+        if mtype == "photo":
+            img_url = str(m.get("url") or "").strip()
+        else:
+            img_url = str(m.get("thumbnail_url") or m.get("url") or "").strip()
+        media_items.append(
+            {
+                "type": mtype,
+                "image_url": img_url if _is_allowed_media_url(img_url) else "",
+                "video_url": str(m.get("url") or "").strip() if mtype in ("video", "gif") else "",
+                "width": m.get("width"),
+                "height": m.get("height"),
+                "duration": m.get("duration"),
+                "alt_text": str(m.get("altText") or m.get("alt_text") or "").strip(),
+            }
+        )
+
+    # Also capture X Article cover image if no regular media is present.
+    if isinstance(article, dict):
+        cover_url = str(((article.get("cover_media") or {}).get("media_info") or {}).get("original_img_url") or "").strip()
+        if cover_url and _is_allowed_media_url(cover_url):
+            media_items.append(
+                {
+                    "type": "article_cover",
+                    "image_url": cover_url,
+                    "video_url": "",
+                    "width": None,
+                    "height": None,
+                    "duration": None,
+                    "alt_text": article_title,
+                }
+            )
+
+    poll = None
+    if isinstance(t.get("poll"), dict):
+        p = t["poll"]
+        poll = {
+            "total_votes": p.get("total_votes"),
+            "ends_at": p.get("ends_at"),
+            "choices": [
+                {
+                    "label": c.get("label"),
+                    "count": c.get("count"),
+                    "percentage": c.get("percentage"),
+                }
+                for c in (p.get("choices") or [])
+                if isinstance(c, dict)
+            ],
+        }
+
+    cn = t.get("community_note")
+    community_note = ""
+    if isinstance(cn, dict):
+        community_note = str(cn.get("text") or "").strip()
+    elif isinstance(cn, str):
+        community_note = cn.strip()
+
+    quote = None
+    if isinstance(t.get("quote"), dict):
+        quote = _normalize_fx_tweet(t["quote"])
+
+    return {
+        "source": "fxtwitter",
+        "id": str(t.get("id") or ""),
+        "url": str(t.get("url") or ""),
+        "author_name": str(author.get("name") or ""),
+        "author_handle": str(author.get("screen_name") or ""),
+        "created_at": str(t.get("created_at") or ""),
+        "text": text,
+        "article_title": article_title,
+        "article_text": article_text,
+        "stats": {
+            "likes": t.get("likes"),
+            "retweets": t.get("retweets"),
+            "replies": t.get("replies"),
+            "bookmarks": t.get("bookmarks"),
+            "views": t.get("views"),
+            "quotes": t.get("quotes"),
+        },
+        "community_note": community_note,
+        "poll": poll,
+        "media": media_items,
+        "quote": quote,
+    }
+
+
+def _normalize_vx_tweet(t: Dict[str, Any]) -> Dict[str, Any]:
+    media_items: List[Dict[str, Any]] = []
+    for m in t.get("media_extended") or []:
+        if not isinstance(m, dict):
+            continue
+        mtype = str(m.get("type") or "image").lower()
+        if mtype == "image":
+            mtype = "photo"
+        img_url = str(m.get("url") or "").strip() if mtype == "photo" else str(m.get("thumbnail_url") or "").strip()
+        media_items.append(
+            {
+                "type": mtype,
+                "image_url": img_url if _is_allowed_media_url(img_url) else "",
+                "video_url": str(m.get("url") or "").strip() if mtype in ("video", "gif") else "",
+                "width": (m.get("size") or {}).get("width") if isinstance(m.get("size"), dict) else None,
+                "height": (m.get("size") or {}).get("height") if isinstance(m.get("size"), dict) else None,
+                "duration": m.get("duration_millis"),
+                "alt_text": str(m.get("altText") or "").strip(),
+            }
+        )
+    quote = _normalize_vx_tweet(t["qrt"]) if isinstance(t.get("qrt"), dict) else None
+    return {
+        "source": "vxtwitter",
+        "id": str(t.get("tweetID") or ""),
+        "url": str(t.get("tweetURL") or ""),
+        "author_name": str(t.get("user_name") or ""),
+        "author_handle": str(t.get("user_screen_name") or ""),
+        "created_at": str(t.get("date") or ""),
+        "text": str(t.get("text") or "").strip(),
+        "article_title": "",
+        "article_text": "",
+        "stats": {
+            "likes": t.get("likes"),
+            "retweets": t.get("retweets"),
+            "replies": t.get("replies"),
+            "bookmarks": None,
+            "views": None,
+            "quotes": None,
+        },
+        "community_note": "",
+        "poll": None,
+        "media": media_items,
+        "quote": quote,
+    }
+
+
+def fetch_tweet(user: str, tweet_id: str) -> Dict[str, Any]:
+    errors: List[str] = []
+
+    # Primary: FxTwitter public API
+    fx_url = f"https://api.fxtwitter.com/{urllib.parse.quote(user, safe='')}/status/{tweet_id}"
+    try:
+        status, body, _ = _http_get_allowlisted(
+            fx_url,
+            allowed_hosts=("api.fxtwitter.com",),
+            timeout=API_TIMEOUT_SECS,
+            max_bytes=MAX_API_BYTES,
+            accept="application/json",
+        )
+        if status == 200:
+            payload = json.loads(body.decode("utf-8", errors="replace"))
+            if isinstance(payload, dict) and isinstance(payload.get("tweet"), dict):
+                return _normalize_fx_tweet(payload["tweet"])
+            errors.append(f"fxtwitter 响应缺少 tweet 字段: {payload.get('message') if isinstance(payload, dict) else 'unknown'}")
+        elif status == 404:
+            errors.append("fxtwitter: 推文不存在、已删除或为私密/受保护账号")
+        elif status == 401:
+            errors.append("fxtwitter: 该推文需要登录或为受限内容，零登录无法查看")
+        else:
+            errors.append(f"fxtwitter HTTP {status}")
+    except Exception as e:
+        errors.append(f"fxtwitter 异常: {e}")
+
+    # Fallback: VxTwitter public API
+    vx_url = f"https://api.vxtwitter.com/{urllib.parse.quote(user, safe='')}/status/{tweet_id}"
+    try:
+        status, body, _ = _http_get_allowlisted(
+            vx_url,
+            allowed_hosts=("api.vxtwitter.com",),
+            timeout=API_TIMEOUT_SECS,
+            max_bytes=MAX_API_BYTES,
+            accept="application/json",
+        )
+        if status == 200:
+            payload = json.loads(body.decode("utf-8", errors="replace"))
+            if isinstance(payload, dict) and payload.get("tweetID"):
+                return _normalize_vx_tweet(payload)
+            errors.append("vxtwitter 响应缺少推文数据")
+        else:
+            errors.append(f"vxtwitter HTTP {status}")
+    except Exception as e:
+        errors.append(f"vxtwitter 异常: {e}")
+
+    raise RuntimeError("读取推文失败（" + "；".join(errors) + "）")
+
+
+def _format_num(v: Any) -> str:
+    if v is None:
+        return "-"
+    try:
+        return f"{int(v):,}"
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def _format_tweet_text(data: Dict[str, Any], indent: str = "") -> str:
+    lines: List[str] = []
+    author = data.get("author_name") or "未知"
+    handle = data.get("author_handle") or ""
+    who = f"{author} (@{handle})" if handle else author
+    lines.append(f"{indent}作者: {who}")
+    if data.get("created_at"):
+        lines.append(f"{indent}时间: {data['created_at']}")
+    if data.get("url"):
+        lines.append(f"{indent}链接: {data['url']}")
+
+    st = data.get("stats") or {}
+    stat_parts = [
+        f"赞 {_format_num(st.get('likes'))}",
+        f"转 {_format_num(st.get('retweets'))}",
+        f"评 {_format_num(st.get('replies'))}",
+    ]
+    if st.get("bookmarks") is not None:
+        stat_parts.append(f"藏 {_format_num(st.get('bookmarks'))}")
+    if st.get("views") is not None:
+        stat_parts.append(f"阅 {_format_num(st.get('views'))}")
+    lines.append(f"{indent}互动: " + " | ".join(stat_parts))
+
+    if data.get("text"):
+        lines.append(f"{indent}正文:")
+        for ln in str(data["text"]).splitlines():
+            lines.append(f"{indent}  {ln}")
+
+    if data.get("article_title") or data.get("article_text"):
+        lines.append(f"{indent}长文 (X Article): {data.get('article_title') or '(无标题)'}")
+        if data.get("article_text"):
+            for ln in str(data["article_text"])[:4500].splitlines():
+                lines.append(f"{indent}  {ln}")
+
+    if data.get("community_note"):
+        lines.append(f"{indent}社区附注 (Community Note):")
+        lines.append(f"{indent}  {data['community_note']}")
+
+    poll = data.get("poll")
+    if isinstance(poll, dict) and poll.get("choices"):
+        lines.append(f"{indent}投票 (总票数 {_format_num(poll.get('total_votes'))}):")
+        for c in poll["choices"]:
+            pct = f" ({c['percentage']}%)" if c.get("percentage") is not None else ""
+            lines.append(f"{indent}  - {c.get('label')}: {_format_num(c.get('count'))}{pct}")
+
+    media = data.get("media") or []
+    if media:
+        lines.append(f"{indent}媒体 ({len(media)}):")
+        for idx, m in enumerate(media, 1):
+            mtype = m.get("type") or "media"
+            dims = f" {m['width']}x{m['height']}" if m.get("width") and m.get("height") else ""
+            alt = f" | alt: {m['alt_text']}" if m.get("alt_text") else ""
+            lines.append(f"{indent}  [{idx}] {mtype}{dims}{alt}")
+
+    quote = data.get("quote")
+    if isinstance(quote, dict):
+        lines.append(f"{indent}引用推文:")
+        lines.append(_format_tweet_text(quote, indent=indent + "  "))
+
+    return "\n".join(lines)
+
+
+def _dl_root(media_dir: str) -> str:
+    dl_root = os.path.join(media_dir, "dl")
+    if not os.path.isdir(dl_root):
+        os.makedirs(dl_root, mode=0o755, exist_ok=True)
+    return dl_root
+
+
+def _count_path(media_dir: str) -> str:
+    return os.path.join(_dl_root(media_dir), ".x_download_count")
+
+
+def _load_turn_count(media_dir: str) -> int:
+    try:
+        with open(_count_path(media_dir), "r", encoding="utf-8") as f:
+            return max(0, int(f.read().strip() or "0"))
+    except (OSError, ValueError):
+        return 0
+
+
+def _save_turn_count(media_dir: str, count: int) -> None:
+    try:
+        with open(_count_path(media_dir), "w", encoding="utf-8") as f:
+            f.write(str(count))
+    except OSError:
+        pass
+
+
+def _emit_output(text: str) -> int:
+    if len(text) > MAX_OUTPUT_CHARS:
+        text = text[:MAX_OUTPUT_CHARS] + "\n...（输出已截断）"
+    if text:
+        sys.stdout.write(text + "\n")
+    return 0
+
+
+def handle_info(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="xscope info", add_help=True)
+    p.add_argument("url", nargs="+")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    try:
+        user, tweet_id = extract_and_validate_tweet_ref(" ".join(args.url))
+        data = fetch_tweet(user, tweet_id)
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+    except RuntimeError as e:
+        sys.stderr.write(f"{e}\n")
+        return 1
+
+    if args.json:
+        return _emit_output(json.dumps(data, ensure_ascii=False, indent=2))
+    return _emit_output(_format_tweet_text(data))
+
+
+def _collect_image_candidates(data: Dict[str, Any], include_quote: bool) -> List[Tuple[str, str]]:
+    """Return list of `(label, image_url)` candidates from tweet media (and optionally quote)."""
+    out: List[Tuple[str, str]] = []
+    for i, m in enumerate(data.get("media") or [], 1):
+        u = str(m.get("image_url") or "").strip()
+        if u and _is_allowed_media_url(u):
+            label = str(m.get("type") or "photo")
+            out.append((f"{label}_{i}", u))
+
+    quote = data.get("quote")
+    if isinstance(quote, dict) and (include_quote or not out):
+        for i, m in enumerate(quote.get("media") or [], 1):
+            u = str(m.get("image_url") or "").strip()
+            if u and _is_allowed_media_url(u):
+                label = str(m.get("type") or "photo")
+                out.append((f"quote_{label}_{i}", u))
+    return out
+
+
+def handle_download(media_dir: str, argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="xscope download", add_help=True)
+    p.add_argument("url", nargs="+")
+    p.add_argument("--index", default=None, help="指定下载序号（最多 6 张，如 '1-4' 或 '1 2'）")
+    p.add_argument("--include-quote", action="store_true", help="同时包含引用推文中的配图")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    try:
+        user, tweet_id = extract_and_validate_tweet_ref(" ".join(args.url))
+        indices = parse_and_cap_index(args.index)
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    used = _load_turn_count(media_dir)
+    if used >= MAX_DOWNLOAD_CALLS_PER_TURN:
+        sys.stderr.write(
+            f"本轮 X/Twitter 媒体下载已达上限（最多 {MAX_DOWNLOAD_CALLS_PER_TURN} 次），可改用 xscope info 读取文字信息\n"
+        )
+        return 1
+
+    try:
+        data = fetch_tweet(user, tweet_id)
+    except RuntimeError as e:
+        sys.stderr.write(f"{e}\n")
+        return 1
+
+    candidates = _collect_image_candidates(data, include_quote=args.include_quote)
+    selected: List[Tuple[int, str, str]] = []
+    for idx in indices:
+        if 1 <= idx <= len(candidates):
+            label, u = candidates[idx - 1]
+            selected.append((idx, label, u))
+    selected = selected[:MAX_IMAGES_PER_CALL]
+
+    x_root = os.path.join(_dl_root(media_dir), "x")
+    sub_dir = os.path.join(x_root, f"tweet-{used + 1}")
+    os.makedirs(sub_dir, mode=0o755, exist_ok=True)
+    os.chmod(x_root, 0o755)
+    os.chmod(sub_dir, 0o755)
+    real_sub = os.path.realpath(sub_dir)
+
+    saved_files: List[str] = []
+    download_errors: List[str] = []
+    for idx, label, img_url in selected:
+        try:
+            status, body, _ = _http_get_allowlisted(
+                img_url,
+                allowed_hosts=ALLOWED_MEDIA_HOSTS,
+                timeout=IMAGE_TIMEOUT_SECS,
+                max_bytes=MAX_IMAGE_BYTES,
+                accept="image/*,*/*;q=0.8",
+            )
+            if status != 200:
+                download_errors.append(f"图 {idx} 下载失败: HTTP {status}")
+                continue
+            ext = _detect_image_ext(body)
+            if not ext:
+                download_errors.append(f"图 {idx} 文件魔数校验未通过（非标准图片格式）")
+                continue
+            fname = f"{idx:02d}_{label}{ext}"
+            fpath = os.path.realpath(os.path.join(real_sub, fname))
+            if not fpath.startswith(real_sub + os.sep):
+                download_errors.append(f"图 {idx} 路径校验失败")
+                continue
+            with open(fpath, "wb") as f:
+                f.write(body)
+            os.chmod(fpath, 0o444)
+            saved_files.append(fpath)
+        except Exception as e:
+            download_errors.append(f"图 {idx} 下载异常: {e}")
+
+    if saved_files:
+        _save_turn_count(media_dir, used + 1)
+    else:
+        shutil.rmtree(sub_dir, ignore_errors=True)
+
+    result = dict(data)
+    result["files"] = saved_files
+    result["download_errors"] = download_errors
+
+    if args.json:
+        return _emit_output(json.dumps(result, ensure_ascii=False, indent=2))
+
+    parts = [_format_tweet_text(data)]
+    if saved_files:
+        parts.append(f"\n已下载图片 ({len(saved_files)}，可调用 read_file 查看):")
+        for fp in saved_files:
+            parts.append(f"  {fp}")
+    else:
+        parts.append("\n未下载到可查看的图片（该推文可能不含图片或配图下载失败）")
+    if download_errors:
+        parts.append("部分下载提示: " + "；".join(download_errors))
+    return _emit_output("\n".join(parts))
+
+
+def run_self_test() -> int:
+    import tempfile
+
+    os.makedirs(MEDIA_PARENT_REAL, exist_ok=True)
+    good_dir = tempfile.mkdtemp(prefix="selftest-x-", dir="/tmp/madoka-media")
+    bad_dir = tempfile.mkdtemp(prefix="other-x-", dir="/tmp")
+    try:
+        assert validate_media_dir(good_dir) == good_dir.rstrip("/")
+        for bad_path in (bad_dir, "/tmp/madoka-media", good_dir + "/../etc"):
+            try:
+                validate_media_dir(bad_path)
+                raise AssertionError(f"Expected ValueError for {bad_path!r}")
+            except ValueError:
+                pass
+
+        # Tweet ref parsing
+        assert extract_and_validate_tweet_ref(
+            "https://x.com/alice_01/status/1234567890123456789?s=20&amp;t=abc"
+        ) == ("alice_01", "1234567890123456789")
+        assert extract_and_validate_tweet_ref(
+            "看看这条 https://mobile.twitter.com/i/web/status/9876543210987654321 太离谱了"
+        ) == ("i", "9876543210987654321")
+        assert extract_and_validate_tweet_ref("123456789012345") == ("i", "123456789012345")
+
+        for bad_u in (
+            "",
+            "http://127.0.0.1/alice/status/1234567890",
+            "https://evil.com/x.com/alice/status/1234567890",
+            "file:///etc/passwd",
+            "https://x.com/alice",
+        ):
+            try:
+                extract_and_validate_tweet_ref(bad_u)
+                raise AssertionError(f"Expected ValueError for {bad_u!r}")
+            except ValueError:
+                pass
+
+        assert _is_allowed_media_url("https://pbs.twimg.com/media/abc.jpg?name=orig")
+        assert not _is_allowed_media_url("https://evil.com/media/abc.jpg")
+        assert not _is_allowed_media_url("http://127.0.0.1/abc.jpg")
+
+        assert _detect_image_ext(b"\xff\xd8\xff\xe0" + b"\x00" * 16) == ".jpg"
+        assert _detect_image_ext(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16) == ".png"
+        assert _detect_image_ext(b"RIFF1234WEBP" + b"\x00" * 8) == ".webp"
+        assert _detect_image_ext(b"GIF89a" + b"\x00" * 16) == ".gif"
+        assert _detect_image_ext(b"<html>not an image</html>") is None
+
+        assert parse_and_cap_index("1-10") == [1, 2, 3, 4, 5, 6]
+        assert parse_and_cap_index("2 4") == [2, 4]
+
+        # Disallowed subcommands rejected
+        for forbidden in ("post", "like", "login", "cookie", "raw"):
+            proc = subprocess.run(
+                [sys.executable, __file__, "--media-dir", good_dir, forbidden],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert proc.returncode != 0, f"Expected failure for {forbidden}"
+
+        # Read-only 0o555 turn root with writable pre-created dl/ subdir (production layout)
+        os.makedirs(os.path.join(good_dir, "dl"), mode=0o755, exist_ok=True)
+        os.chmod(good_dir, 0o555)
+        os.makedirs(os.path.join(_dl_root(good_dir), "x", "tweet-1"), mode=0o755, exist_ok=True)
+
+        _save_turn_count(good_dir, MAX_DOWNLOAD_CALLS_PER_TURN)
+        assert _load_turn_count(good_dir) == MAX_DOWNLOAD_CALLS_PER_TURN
+        proc_cap = subprocess.run(
+            [
+                sys.executable,
+                __file__,
+                "--media-dir",
+                good_dir,
+                "download",
+                "https://x.com/alice/status/1234567890123456789",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_cap.returncode == 1
+        assert "上限" in proc_cap.stderr
+
+        print("XSCOPE_SELF_TEST_PASS")
+        return 0
+    finally:
+        try:
+            os.chmod(good_dir, 0o755)
+        except OSError:
+            pass
+        shutil.rmtree(good_dir, ignore_errors=True)
+        shutil.rmtree(bad_dir, ignore_errors=True)
+
+
+def main(argv: Sequence[str]) -> int:
+    if len(argv) == 2 and argv[1] == "--self-test":
+        return run_self_test()
+
+    # Allow Owner convenience `xscope info <url>` when not inside a guest-restricted session.
+    if len(argv) >= 3 and argv[1] == "info" and not os.environ.get("MADOKA_GUEST_MEDIA_DIR"):
+        return handle_info(argv[2:])
+
+    if len(argv) < 4 or argv[1] != "--media-dir":
+        sys.stderr.write("用法: xscope --media-dir <DIR> <info|download> [args...]\n")
+        return 2
+
+    try:
+        media_dir = validate_media_dir(argv[2])
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    sub = argv[3]
+    rest = list(argv[4:])
+    if sub == "info":
+        return handle_info(rest)
+    if sub == "download":
+        return handle_download(media_dir, rest)
+
+    sys.stderr.write(f"不支持的子命令: {sub}（仅允许 info / download）\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
