@@ -3,7 +3,31 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${MADOKA_PROJECT_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
-USER_HOME="${HOME:-$(eval echo ~"$(id -un)")}"
+_resolve_real_home() {
+  if [ -n "${MADOKA_REAL_HOME:-}" ] && [ -d "$MADOKA_REAL_HOME" ]; then
+    printf '%s' "$MADOKA_REAL_HOME"
+    return
+  fi
+  # Shared-group owner turns run under guest_home as HOME so the CLI can access
+  # the shared conversation DB; resolve the real account home from passwd so
+  # LaunchAgents lookup, cargo/gh config, and secret-guard local rules still work.
+  local pw_home=""
+  if command -v python3 >/dev/null 2>&1; then
+    pw_home="$(python3 -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null || true)"
+  fi
+  if [ -z "$pw_home" ]; then
+    pw_home="$(eval echo ~"$(id -un)" 2>/dev/null || true)"
+  fi
+  if [ -n "$pw_home" ] && [ -d "$pw_home" ]; then
+    printf '%s' "$pw_home"
+    return
+  fi
+  printf '%s' "${HOME:-}"
+}
+
+USER_HOME="$(_resolve_real_home)"
+export HOME="$USER_HOME"
+export MADOKA_REAL_HOME="$USER_HOME"
 STATE_DIR="${MADOKA_STATE_DIR:-$USER_HOME/.local/state/madoka}"
 RELEASES_DIR="$STATE_DIR/releases"
 BACKUPS_DIR="$STATE_DIR/backups"

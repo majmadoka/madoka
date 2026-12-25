@@ -149,11 +149,26 @@ def check_forbidden_path(rel_path: str) -> str | None:
     return None
 
 
+def _real_home_dir() -> pathlib.Path:
+    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    if env_home:
+        return pathlib.Path(env_home).expanduser()
+    try:
+        import pwd
+
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+        if pw_dir:
+            return pathlib.Path(pw_dir)
+    except Exception:
+        pass
+    return pathlib.Path.home()
+
+
 def default_local_patterns_path() -> pathlib.Path:
     env_p = os.environ.get("MADOKA_SECRET_PATTERNS_FILE", "").strip()
     if env_p:
         return pathlib.Path(env_p).expanduser()
-    return pathlib.Path.home() / ".madoka" / "secret-guard-patterns.txt"
+    return _real_home_dir() / ".madoka" / "secret-guard-patterns.txt"
 
 
 def load_local_rules(path: pathlib.Path) -> list[LocalRule]:
