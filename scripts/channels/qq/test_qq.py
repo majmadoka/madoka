@@ -911,6 +911,214 @@ class TestQQCli(unittest.TestCase):
         self.assertTrue(os.path.isfile(got[0]["path"]))
         self.assertIn("track2.m4a", err.getvalue())
 
+    def test_cmd_download_record_dual_track_success(self):
+        import base64
+        import io
+        import json
+
+        parser = qq.build_parser()
+        out_dir = os.path.join(self.tmpdir.name, "dl-record-dual")
+
+        def fake_api_post(endpoint, payload=None):
+            if endpoint == "/get_msg":
+                return {
+                    "data": {
+                        "message_id": 777010,
+                        "message": [
+                            {
+                                "type": "record",
+                                "data": {
+                                    "file": "sample_voice.amr",
+                                },
+                            }
+                        ],
+                    }
+                }
+            raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+        def fake_soft_post(endpoint, payload=None, timeout=15.0):
+            if endpoint == "/get_record":
+                self.assertEqual(payload.get("out_format"), "mp3")
+                self.assertEqual(payload.get("file"), "sample_voice.amr")
+                return {
+                    "status": "ok",
+                    "retcode": 0,
+                    "data": {
+                        "out_format": "mp3",
+                        "base64": base64.b64encode(b"ID3\x04\x00\x00\x00\x00\x00\x00fake-mp3").decode("ascii"),
+                    },
+                }
+            if endpoint == "/fetch_ptt_text":
+                self.assertEqual(payload.get("message_id"), 777010)
+                return {
+                    "status": "ok",
+                    "retcode": 0,
+                    "data": {"text": "今天晚上一起吃拉面吧"},
+                }
+            raise AssertionError(f"unexpected soft endpoint: {endpoint}")
+
+        class FakeVoiceSandbox:
+            @staticmethod
+            def inspect_and_extract(raw_path, out_d, fname, **kwargs):
+                os.unlink(raw_path)
+                audio_p = os.path.join(out_d, os.path.basename(fname))
+                with open(audio_p, "wb") as fw:
+                    fw.write(b"validated-voice-mp3")
+                return {
+                    "ok": True,
+                    "kind": "audio",
+                    "format": "mp3",
+                    "duration_secs": 4.6,
+                    "path": audio_p,
+                    "bytes": 19,
+                    "warnings": [],
+                }
+
+        args = parser.parse_args(
+            [
+                "download",
+                "--out",
+                out_dir,
+                "--visual-only",
+                "--sandbox-files",
+                "--include-records",
+                "--max-audios",
+                "2",
+                "--json",
+                "777010",
+            ]
+        )
+        buf = io.StringIO()
+        err = io.StringIO()
+        with patch.object(qq, "api_post", side_effect=fake_api_post), \
+             patch.object(qq, "_api_post_soft", side_effect=fake_soft_post), \
+             patch.object(qq, "_load_doc_sandbox", return_value=FakeVoiceSandbox), \
+             patch("sys.stdout", buf), \
+             patch("sys.stderr", err):
+            qq.cmd_download(args)
+
+        got = json.loads(buf.getvalue())
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["type"], "record_audio")
+        self.assertTrue(got[0]["sandboxed"])
+        self.assertEqual(got[0]["format"], "mp3")
+        self.assertEqual(got[0]["duration_secs"], 4.6)
+        self.assertEqual(got[0]["transcript"], "今天晚上一起吃拉面吧")
+        self.assertTrue(os.path.isfile(got[0]["path"]))
+
+    def test_cmd_download_record_falls_back_to_ptt_text_when_audio_fails(self):
+        import io
+        import json
+
+        parser = qq.build_parser()
+        out_dir = os.path.join(self.tmpdir.name, "dl-record-fallback")
+
+        def fake_api_post(endpoint, payload=None):
+            if endpoint == "/get_msg":
+                return {
+                    "data": {
+                        "message_id": 777011,
+                        "message": [
+                            {"type": "record", "data": {"file": "broken.amr"}},
+                        ],
+                    }
+                }
+            raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+        def fake_soft_post(endpoint, payload=None, timeout=15.0):
+            if endpoint == "/get_record":
+                raise qq.OneBotApiError("ffmpeg failed")
+            if endpoint == "/fetch_ptt_text":
+                return {"status": "ok", "retcode": 0, "data": {"text": "兜底转文字成功"}}
+            raise AssertionError(f"unexpected soft endpoint: {endpoint}")
+
+        args = parser.parse_args(
+            ["download", "--out", out_dir, "--visual-only", "--include-records", "--json", "777011"]
+        )
+        buf = io.StringIO()
+        err = io.StringIO()
+        with patch.object(qq, "api_post", side_effect=fake_api_post), \
+             patch.object(qq, "_api_post_soft", side_effect=fake_soft_post), \
+             patch("sys.stdout", buf), \
+             patch("sys.stderr", err):
+            qq.cmd_download(args)
+
+        got = json.loads(buf.getvalue())
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["type"], "record_text")
+        self.assertIsNone(got[0]["path"])
+        self.assertEqual(got[0]["transcript"], "兜底转文字成功")
+
+    def test_cmd_download_record_keeps_audio_when_ptt_text_fails(self):
+        import base64
+        import io
+        import json
+
+        parser = qq.build_parser()
+        out_dir = os.path.join(self.tmpdir.name, "dl-record-audio-only")
+
+        def fake_api_post(endpoint, payload=None):
+            if endpoint == "/get_msg":
+                return {
+                    "data": {
+                        "message_id": 777012,
+                        "message": [
+                            {"type": "record", "data": {"file": "sing.amr"}},
+                        ],
+                    }
+                }
+            raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+        def fake_soft_post(endpoint, payload=None, timeout=15.0):
+            if endpoint == "/get_record":
+                return {
+                    "status": "ok",
+                    "retcode": 0,
+                    "data": {
+                        "out_format": "mp3",
+                        "base64": base64.b64encode(b"ID3\x04\x00\x00\x00\x00\x00\x00song").decode("ascii"),
+                    },
+                }
+            if endpoint == "/fetch_ptt_text":
+                raise qq.OneBotApiError("ptt timeout")
+            raise AssertionError(f"unexpected soft endpoint: {endpoint}")
+
+        class FakeVoiceSandbox:
+            @staticmethod
+            def inspect_and_extract(raw_path, out_d, fname, **kwargs):
+                os.unlink(raw_path)
+                audio_p = os.path.join(out_d, os.path.basename(fname))
+                with open(audio_p, "wb") as fw:
+                    fw.write(b"validated-song")
+                return {
+                    "ok": True,
+                    "kind": "audio",
+                    "format": "mp3",
+                    "duration_secs": 8.2,
+                    "path": audio_p,
+                    "bytes": 14,
+                    "warnings": [],
+                }
+
+        args = parser.parse_args(
+            ["download", "--out", out_dir, "--visual-only", "--include-records", "--json", "777012"]
+        )
+        buf = io.StringIO()
+        err = io.StringIO()
+        with patch.object(qq, "api_post", side_effect=fake_api_post), \
+             patch.object(qq, "_api_post_soft", side_effect=fake_soft_post), \
+             patch.object(qq, "_load_doc_sandbox", return_value=FakeVoiceSandbox), \
+             patch("sys.stdout", buf), \
+             patch("sys.stderr", err):
+            qq.cmd_download(args)
+
+        got = json.loads(buf.getvalue())
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["type"], "record_audio")
+        self.assertNotIn("transcript", got[0])
+        self.assertEqual(got[0]["duration_secs"], 8.2)
+        self.assertTrue(os.path.isfile(got[0]["path"]))
+
 
 if __name__ == "__main__":
     unittest.main()

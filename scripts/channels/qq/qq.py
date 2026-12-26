@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import ipaddress
 import json
@@ -156,6 +157,19 @@ def call_onebot(endpoint: str, payload: dict) -> dict:
 def api_post(endpoint: str, payload: dict) -> dict:
     """Internal OneBot call that routes through call_onebot and validates retcode."""
     res = call_onebot(endpoint, payload)
+    if not isinstance(res, dict):
+        raise OneBotApiError(f"Invalid response on {endpoint}: {res!r}")
+    status = res.get("status")
+    retcode = res.get("retcode", 0)
+    if status == "failed" or (isinstance(retcode, int) and retcode != 0):
+        msg = res.get("wording") or res.get("message") or f"retcode={retcode}"
+        raise OneBotApiError(f"OneBot API error on {endpoint}: {msg}")
+    return res
+
+
+def _api_post_soft(endpoint: str, payload: dict, timeout: float = 15.0) -> dict:
+    """OneBot POST helper that raises OneBotApiError instead of calling sys.exit(1)."""
+    res = _http_post_json(endpoint, payload, timeout=timeout)
     if not isinstance(res, dict):
         raise OneBotApiError(f"Invalid response on {endpoint}: {res!r}")
     status = res.get("status")
@@ -2180,6 +2194,149 @@ def _collect_downloadable_segments(
     return collected
 
 
+DEFAULT_VOICE_TRANSCRIPT_MAX_CHARS = 2000
+
+
+def _sanitize_voice_transcript(raw: Any, max_chars: int = DEFAULT_VOICE_TRANSCRIPT_MAX_CHARS) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not cleaned:
+        return None
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip() + "..."
+    return cleaned
+
+
+def _fetch_record_ptt_text(message_id: int, timeout: float = 12.0) -> Optional[str]:
+    try:
+        res = _api_post_soft("/fetch_ptt_text", {"message_id": int(message_id)}, timeout=timeout)
+    except OneBotApiError as e:
+        sys.stderr.write(f"获取语音官方转文字失败 (msg #{message_id}): {e}\n")
+        return None
+    data = res.get("data")
+    if isinstance(data, dict):
+        return _sanitize_voice_transcript(data.get("text"))
+    return None
+
+
+def _fetch_record_audio_sandboxed(
+    sdata: Dict[str, Any],
+    out_dir: str,
+    idx: int,
+    max_bytes: int,
+) -> Optional[Dict[str, Any]]:
+    file_ref = str(sdata.get("file") or "").strip()
+    file_id = str(sdata.get("file_id") or "").strip()
+    payload: Dict[str, Any] = {"out_format": "mp3"}
+    if file_ref:
+        payload["file"] = file_ref
+    elif file_id:
+        payload["file_id"] = file_id
+    else:
+        sys.stderr.write(f"跳过缺少 file/file_id 的语音条 #{idx}\n")
+        return None
+
+    try:
+        res = _api_post_soft("/get_record", payload, timeout=25.0)
+    except OneBotApiError as e:
+        sys.stderr.write(f"转码语音条 #{idx} 为 mp3 失败: {e}\n")
+        return None
+
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    b64_data = str(data.get("base64") or "").strip()
+    if not b64_data:
+        sys.stderr.write(f"语音条 #{idx} 转码未返回 base64 音频数据\n")
+        return None
+    if len(b64_data) > (max_bytes * 4 // 3) + 64:
+        sys.stderr.write(f"跳过超限语音条 #{idx} (base64 长度超限)\n")
+        return None
+    try:
+        raw_bytes = base64.b64decode(b64_data, validate=False)
+    except Exception as e:
+        sys.stderr.write(f"解码语音条 #{idx} base64 失败: {e}\n")
+        return None
+    if not raw_bytes or len(raw_bytes) > max_bytes:
+        sys.stderr.write(f"跳过大小异常或超限的语音条 #{idx} ({len(raw_bytes)} bytes)\n")
+        return None
+
+    rec_out_dir = os.path.join(out_dir, f"rec_{idx}")
+    os.makedirs(rec_out_dir, mode=0o755, exist_ok=True)
+    raw_dest = os.path.join(rec_out_dir, f".raw_voice_{idx}_{os.getpid()}.mp3")
+    try:
+        with open(raw_dest, "wb") as fw:
+            fw.write(raw_bytes)
+        sandbox = _load_doc_sandbox()
+        ares = sandbox.inspect_and_extract(
+            raw_dest,
+            rec_out_dir,
+            f"voice_{idx}.mp3",
+            max_bytes=max_bytes,
+            delete_raw=True,
+        )
+    except Exception as e:
+        try:
+            if os.path.exists(raw_dest):
+                os.unlink(raw_dest)
+        except OSError:
+            pass
+        sys.stderr.write(f"语音条 #{idx} 沙箱校验失败: {e}\n")
+        return None
+
+    if ares.get("kind") != "audio" or not ares.get("path"):
+        return None
+    return {
+        "type": "record_audio",
+        "kind": "audio",
+        "format": str(ares.get("format") or "mp3"),
+        "duration_secs": ares.get("duration_secs"),
+        "path": str(ares["path"]),
+        "bytes": int(ares.get("bytes") or len(raw_bytes)),
+        "sandboxed": True,
+        "warnings": ares.get("warnings") or [],
+    }
+
+
+def _process_record_segment(
+    sdata: Dict[str, Any],
+    *,
+    message_id: int,
+    is_top_level: bool,
+    out_dir: str,
+    idx: int,
+    max_bytes: int,
+    allow_audio: bool,
+) -> Optional[Dict[str, Any]]:
+    audio_item: Optional[Dict[str, Any]] = None
+    transcript: Optional[str] = None
+
+    if allow_audio and is_top_level:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_audio = pool.submit(_fetch_record_audio_sandboxed, sdata, out_dir, idx, max_bytes)
+            fut_text = pool.submit(_fetch_record_ptt_text, message_id)
+            audio_item = fut_audio.result()
+            transcript = fut_text.result()
+    elif allow_audio:
+        audio_item = _fetch_record_audio_sandboxed(sdata, out_dir, idx, max_bytes)
+    elif is_top_level:
+        transcript = _fetch_record_ptt_text(message_id)
+
+    if audio_item is not None:
+        if transcript:
+            audio_item["transcript"] = transcript
+        return audio_item
+    if transcript:
+        return {
+            "type": "record_text",
+            "kind": "text",
+            "sandboxed": True,
+            "path": None,
+            "transcript": transcript,
+        }
+    return None
+
+
 def cmd_download(args: argparse.Namespace) -> None:
     segs: List[Any] = []
     get_msg_err: Optional[OneBotApiError] = None
@@ -2194,6 +2351,7 @@ def cmd_download(args: argparse.Namespace) -> None:
     images_only = bool(getattr(args, "images_only", False))
     visual_only = bool(getattr(args, "visual_only", False))
     sandbox_files = bool(getattr(args, "sandbox_files", False))
+    include_records = bool(getattr(args, "include_records", False))
     delete_raw_video = bool(getattr(args, "delete_raw_video", False))
     max_files = max(0, int(getattr(args, "max_files", 0)))
     max_videos = max(0, int(getattr(args, "max_videos", 0)))
@@ -2220,6 +2378,10 @@ def cmd_download(args: argparse.Namespace) -> None:
         if get_msg_err is not None:
             raise get_msg_err
 
+        top_level_record_ids = {
+            id(s) for s in segs if isinstance(s, dict) and str(s.get("type") or "") == "record"
+        }
+
         out_dir = args.out or f"/tmp/qqcli-media/{args.message_id}"
         os.makedirs(out_dir, exist_ok=True)
 
@@ -2237,12 +2399,36 @@ def cmd_download(args: argparse.Namespace) -> None:
             if images_only and stype != "image":
                 continue
             if visual_only:
-                allowed_types = ("image", "video", "file") if sandbox_files else ("image", "video")
-                if stype not in allowed_types:
+                allowed = ["image", "video"]
+                if sandbox_files:
+                    allowed.extend(["file", "record"])
+                elif include_records:
+                    allowed.append("record")
+                if stype not in allowed:
                     continue
             if stype == "video" and max_videos > 0 and videos_done >= max_videos:
                 continue
             sdata = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+            if stype == "record":
+                allow_audio = max_audios < 0 or audios_done < max_audios
+                if not allow_audio:
+                    sys.stderr.write(
+                        f"语音条 #{idx} 超出本轮音频上限（最多 {max_audios} 个音频），仅尝试拉取官方转文字\n"
+                    )
+                rec_item = _process_record_segment(
+                    sdata,
+                    message_id=args.message_id,
+                    is_top_level=(id(seg) in top_level_record_ids),
+                    out_dir=out_dir,
+                    idx=idx,
+                    max_bytes=max_doc_bytes,
+                    allow_audio=allow_audio,
+                )
+                if rec_item is not None:
+                    downloaded.append(rec_item)
+                    if rec_item.get("type") == "record_audio":
+                        audios_done += 1
+                continue
             if stype == "file" and sandbox_files:
                 if max_docs > 0 and docs_done >= max_docs:
                     continue
@@ -2526,6 +2712,17 @@ def cmd_download(args: argparse.Namespace) -> None:
             print(
                 f"file_audio | {item['path']} (音频文件「{fname}」，格式={fmt}{dur_str}，已通过隔离沙箱安全校验，直接 read_file 收听即可)"
             )
+        elif item.get("type") == "record_audio" and item.get("path"):
+            fmt = item.get("format") or "mp3"
+            dur = item.get("duration_secs")
+            dur_str = f"，时长约{_fmt_audio_duration(dur)}" if dur else ""
+            print(
+                f"record_audio | {item['path']} (QQ语音条，格式={fmt}{dur_str}，已通过隔离沙箱安全校验，直接 read_file 收听即可)"
+            )
+            if item.get("transcript"):
+                print(f"  QQ官方语音转文字参考: {item['transcript']}")
+        elif item.get("type") == "record_text" and item.get("transcript"):
+            print(f"record_text | QQ官方语音转文字参考: {item['transcript']}")
         else:
             print(f"{item['type']} | {item['path']}")
 
@@ -3269,8 +3466,9 @@ def build_parser() -> argparse.ArgumentParser:
     pdl.add_argument("--out", help="Output directory (default /tmp/qqcli-media/<message_id>)")
     pdl.add_argument("--depth", type=int, default=3, help="Max nested forward recursion depth (default 3)")
     pdl.add_argument("--images-only", action="store_true", help="Only download image segments")
-    pdl.add_argument("--visual-only", action="store_true", help="Only download image and video segments (plus file segments when --sandbox-files is set)")
-    pdl.add_argument("--sandbox-files", action="store_true", help="Download and extract document/file segments inside isolated Docker sandbox (deletes raw binary)")
+    pdl.add_argument("--visual-only", action="store_true", help="Only download image and video segments (plus file/record segments when --sandbox-files/--include-records is set)")
+    pdl.add_argument("--sandbox-files", action="store_true", help="Download and extract document/file/record segments inside isolated Docker sandbox (deletes raw binary)")
+    pdl.add_argument("--include-records", action="store_true", help="Include QQ voice record segments (transcoded sandboxed mp3 + official STT transcript) even in --visual-only mode")
     pdl.add_argument("--delete-raw-video", action="store_true", help="Delete raw video file immediately after frame slicing")
     pdl.add_argument("--max-files", type=int, default=0, help="Max files to download (0 = unlimited)")
     pdl.add_argument("--max-videos", type=int, default=0, help="Max videos to download and slice (0 = unlimited)")

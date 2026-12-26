@@ -878,6 +878,9 @@ fn summarize_group_context_text(event: &MsgEvent, incoming: &IncomingParsed) -> 
     if incoming.has_videos {
         parts.push("[视频]".to_string());
     }
+    if incoming.has_records {
+        parts.push("[语音]".to_string());
+    }
     if !incoming.forward_refs.is_empty() {
         parts.push("[合并转发]".to_string());
     }
@@ -981,13 +984,14 @@ struct IncomingParsed {
     has_images: bool,
     has_videos: bool,
     has_files: bool,
+    has_records: bool,
     text: String,
     forward_refs: Vec<ForwardRef>,
 }
 
 impl IncomingParsed {
     fn has_direct_visual_media(&self) -> bool {
-        self.has_images || self.has_videos || self.has_files
+        self.has_images || self.has_videos || self.has_files || self.has_records
     }
 }
 
@@ -1001,22 +1005,30 @@ struct QuotedMessage {
     has_images: bool,
     has_videos: bool,
     has_files: bool,
+    has_records: bool,
     has_forward_visual_media: bool,
     raw_data: Option<Value>,
 }
 
 impl QuotedMessage {
     fn has_visual_media(&self) -> bool {
-        self.has_images || self.has_videos || self.has_files || self.has_forward_visual_media
+        self.has_images
+            || self.has_videos
+            || self.has_files
+            || self.has_records
+            || self.has_forward_visual_media
     }
 }
 
 fn is_media_placeholder_text(s: &str) -> bool {
-    matches!(s.trim(), "[图片]" | "[视频]" | "[文件]")
+    matches!(s.trim(), "[图片]" | "[视频]" | "[文件]" | "[语音]")
 }
 
 fn expanded_forward_has_visual_media(expanded: &str) -> bool {
-    expanded.contains("[图片") || expanded.contains("[视频]") || expanded.contains("[文件")
+    expanded.contains("[图片")
+        || expanded.contains("[视频]")
+        || expanded.contains("[文件")
+        || expanded.contains("[语音]")
 }
 
 pub(crate) fn format_face_segment(data: &Value) -> String {
@@ -1071,6 +1083,7 @@ fn parse_incoming_segments(event: &MsgEvent) -> IncomingParsed {
     let mut has_images = false;
     let mut has_videos = false;
     let mut has_files = false;
+    let mut has_records = false;
     let mut text = String::new();
     let mut forward_refs = Vec::new();
 
@@ -1100,6 +1113,8 @@ fn parse_incoming_segments(event: &MsgEvent) -> IncomingParsed {
             has_videos = true;
         } else if seg.kind == "file" {
             has_files = true;
+        } else if seg.kind == "record" {
+            has_records = true;
         } else if seg.kind == "text" {
             if let Some(t) = seg.data.get("text").and_then(|v| v.as_str()) {
                 text.push_str(t);
@@ -1141,6 +1156,7 @@ fn parse_incoming_segments(event: &MsgEvent) -> IncomingParsed {
         has_images,
         has_videos,
         has_files,
+        has_records,
         text,
         forward_refs,
     }
@@ -1264,6 +1280,13 @@ fn parse_quoted_from_data(data: &Value) -> Option<QuotedMessage> {
             arr.iter()
                 .any(|seg| seg.get("type").and_then(|v| v.as_str()) == Some("file"))
         });
+    let has_records = data
+        .get("message")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|seg| seg.get("type").and_then(|v| v.as_str()) == Some("record"))
+        });
     let text = extract_quoted_text(data);
     Some(QuotedMessage {
         msg_id,
@@ -1274,6 +1297,7 @@ fn parse_quoted_from_data(data: &Value) -> Option<QuotedMessage> {
         has_images,
         has_videos,
         has_files,
+        has_records,
         has_forward_visual_media: false,
         raw_data: Some(data.clone()),
     })
@@ -1452,6 +1476,29 @@ enum DownloadedMediaKind {
         format: String,
         duration_secs: Option<f64>,
     },
+    VoiceRecord {
+        format: String,
+        duration_secs: Option<f64>,
+        transcript: Option<String>,
+    },
+    VoiceTranscriptOnly {
+        transcript: String,
+    },
+}
+
+const MAX_VOICE_TRANSCRIPT_CHARS: usize = 2000;
+
+fn sanitize_voice_transcript(raw: &str) -> Option<String> {
+    let cleaned = raw.replace('\0', "").replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut clipped: String = trimmed.chars().take(MAX_VOICE_TRANSCRIPT_CHARS).collect();
+    if trimmed.chars().count() > MAX_VOICE_TRANSCRIPT_CHARS {
+        clipped.push_str("...");
+    }
+    Some(clipped)
 }
 
 fn format_audio_duration(secs: f64) -> String {
@@ -1470,8 +1517,106 @@ fn format_audio_duration(secs: f64) -> String {
 
 #[derive(Debug, Clone, PartialEq)]
 struct DownloadedMedia {
-    path: PathBuf,
+    path: Option<PathBuf>,
     kind: DownloadedMediaKind,
+}
+
+fn format_downloaded_media_entry(is_quoted: bool, item: &DownloadedMedia) -> String {
+    let scope = if is_quoted { "引用" } else { "当前消息" };
+    match (&item.kind, &item.path) {
+        (DownloadedMediaKind::VoiceRecord { format, duration_secs, transcript }, Some(path)) => {
+            let dur = duration_secs
+                .map(format_audio_duration)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("，时长约{s}"))
+                .unwrap_or_default();
+            let mut line = format!(
+                "- [{scope}语音({format}{dur}，已通过隔离沙箱校验，请调用read_file直接收听)] {}\n",
+                path.display()
+            );
+            if let Some(text) = transcript {
+                line.push_str(&format!("  QQ官方语音转文字参考: {text}\n"));
+            }
+            line
+        }
+        (DownloadedMediaKind::VoiceTranscriptOnly { transcript }, _) => {
+            format!(
+                "- [{scope}语音转文字（原音频转码未成功，以下为QQ官方语音转文字参考）] {transcript}\n"
+            )
+        }
+        (kind, Some(path)) => {
+            let label = match kind {
+                DownloadedMediaKind::AnimatedImage { sampled, total }
+                    if *sampled > 0 && *total > 0 =>
+                {
+                    format!("{scope}动图抽帧(共{total}帧，已按时间序抽{sampled}帧拼图)")
+                }
+                DownloadedMediaKind::AnimatedImage { .. } => format!("{scope}动图抽帧拼图"),
+                DownloadedMediaKind::VideoFrames {
+                    sampled,
+                    duration_secs,
+                } if *sampled > 0 && *duration_secs > 0.0 => {
+                    format!(
+                        "{scope}视频切片(时长约{duration_secs:.1}秒，已按时间序抽{sampled}帧拼图)"
+                    )
+                }
+                DownloadedMediaKind::VideoFrames { .. } => format!("{scope}视频切片拼图"),
+                DownloadedMediaKind::VideoAudio {
+                    format,
+                    duration_secs,
+                } => {
+                    let dur = duration_secs
+                        .map(format_audio_duration)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("，时长约{s}"))
+                        .unwrap_or_default();
+                    format!("{scope}视频音轨({format}{dur}，已通过隔离沙箱校验，请调用read_file直接收听)")
+                }
+                DownloadedMediaKind::SandboxedDoc {
+                    file_name,
+                    doc_kind,
+                    chars,
+                    pages,
+                } => match pages {
+                    Some(p) => format!("{scope}文档「{file_name}」沙箱提取文本({doc_kind}，共{p}页，约{chars}字)"),
+                    None => format!("{scope}文档「{file_name}」沙箱提取文本({doc_kind}，约{chars}字)"),
+                },
+                DownloadedMediaKind::SandboxedPdf {
+                    file_name,
+                    pages,
+                    likely_scanned,
+                } => {
+                    let pinfo = pages.map(|p| format!("共{p}页，")).unwrap_or_default();
+                    if *likely_scanned {
+                        format!("{scope}PDF「{file_name}」({pinfo}疑似扫描件，建议直接read_file查看)")
+                    } else {
+                        format!("{scope}PDF「{file_name}」({pinfo}安全校验原PDF，看图表/排版可直接read_file)")
+                    }
+                }
+                DownloadedMediaKind::SandboxedImage { file_name } => {
+                    format!("{scope}文档图片「{file_name}」")
+                }
+                DownloadedMediaKind::SandboxedAudio {
+                    file_name,
+                    format,
+                    duration_secs,
+                } => {
+                    let dur = duration_secs
+                        .map(format_audio_duration)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("，时长约{s}"))
+                        .unwrap_or_default();
+                    format!("{scope}音频「{file_name}」({format}{dur}，已通过隔离沙箱校验，请调用read_file直接收听)")
+                }
+                DownloadedMediaKind::Image => format!("{scope}图片"),
+                DownloadedMediaKind::VoiceRecord { .. } | DownloadedMediaKind::VoiceTranscriptOnly { .. } => {
+                    unreachable!()
+                }
+            };
+            format!("- [{label}] {}\n", path.display())
+        }
+        _ => String::new(),
+    }
 }
 
 #[cfg(unix)]
@@ -1569,6 +1714,7 @@ async fn download_message_media(
         .arg(MAX_FORWARD_MEDIA_DEPTH.to_string())
         .arg("--visual-only")
         .arg("--sandbox-files")
+        .arg("--include-records")
         .arg("--delete-raw-video")
         .arg("--max-videos")
         .arg(MAX_TURN_VIDEOS.to_string())
@@ -1660,7 +1806,7 @@ async fn download_message_media(
                                     );
                                 }
                                 media.push(DownloadedMedia {
-                                    path: canon_file,
+                                    path: Some(canon_file),
                                     kind: DownloadedMediaKind::SandboxedDoc {
                                         file_name: file_name.clone(),
                                         doc_kind,
@@ -1688,7 +1834,7 @@ async fn download_message_media(
                                         );
                                     }
                                     media.push(DownloadedMedia {
-                                        path: canon_file,
+                                        path: Some(canon_file),
                                         kind: DownloadedMediaKind::SandboxedPdf {
                                             file_name,
                                             pages,
@@ -1725,7 +1871,7 @@ async fn download_message_media(
                                     .unwrap_or("图片文件")
                                     .to_string();
                                 media.push(DownloadedMedia {
-                                    path: canon_file,
+                                    path: Some(canon_file),
                                     kind: DownloadedMediaKind::SandboxedImage { file_name },
                                 });
                             }
@@ -1766,7 +1912,7 @@ async fn download_message_media(
                                     .and_then(|v| v.as_f64())
                                     .filter(|d| d.is_finite() && *d > 0.0);
                                 media.push(DownloadedMedia {
-                                    path: canon_file,
+                                    path: Some(canon_file),
                                     kind: DownloadedMediaKind::SandboxedAudio {
                                         file_name,
                                         format,
@@ -1777,6 +1923,73 @@ async fn download_message_media(
                         }
                     }
                 }
+            }
+            continue;
+        }
+        if stype == "record_audio"
+            && item.get("sandboxed").and_then(|v| v.as_bool()).unwrap_or(false)
+        {
+            let transcript = item
+                .get("transcript")
+                .and_then(|v| v.as_str())
+                .and_then(sanitize_voice_transcript);
+            let mut pushed_audio = false;
+            if let Some(rp) = raw_path {
+                if let Ok(canon_file) = std::fs::canonicalize(rp) {
+                    if canon_file.starts_with(&canon_dir) {
+                        if let Ok(meta) = std::fs::metadata(&canon_file) {
+                            if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_DOC_BYTES {
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    let _ = std::fs::set_permissions(
+                                        &canon_file,
+                                        std::fs::Permissions::from_mode(0o444),
+                                    );
+                                }
+                                let format = item
+                                    .get("format")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("mp3")
+                                    .to_string();
+                                let duration_secs = item
+                                    .get("duration_secs")
+                                    .and_then(|v| v.as_f64())
+                                    .filter(|d| d.is_finite() && *d > 0.0);
+                                media.push(DownloadedMedia {
+                                    path: Some(canon_file),
+                                    kind: DownloadedMediaKind::VoiceRecord {
+                                        format,
+                                        duration_secs,
+                                        transcript: transcript.clone(),
+                                    },
+                                });
+                                pushed_audio = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !pushed_audio {
+                if let Some(text) = transcript {
+                    media.push(DownloadedMedia {
+                        path: None,
+                        kind: DownloadedMediaKind::VoiceTranscriptOnly { transcript: text },
+                    });
+                }
+            }
+            continue;
+        }
+        if stype == "record_text" {
+            if let Some(transcript) = item
+                .get("transcript")
+                .and_then(|v| v.as_str())
+                .and_then(sanitize_voice_transcript)
+            {
+                media.push(DownloadedMedia {
+                    path: None,
+                    kind: DownloadedMediaKind::VoiceTranscriptOnly { transcript },
+                });
             }
             continue;
         }
@@ -1859,7 +2072,7 @@ async fn download_message_media(
                                         .and_then(|v| v.as_f64())
                                         .unwrap_or(0.0);
                                     media.push(DownloadedMedia {
-                                        path: PathBuf::from(fp),
+                                        path: Some(PathBuf::from(fp)),
                                         kind: DownloadedMediaKind::VideoFrames {
                                             sampled,
                                             duration_secs,
@@ -1899,7 +2112,7 @@ async fn download_message_media(
                                 .and_then(|v| v.as_f64())
                                 .filter(|d| d.is_finite() && *d > 0.0);
                             media.push(DownloadedMedia {
-                                path: canon_audio,
+                                path: Some(canon_audio),
                                 kind: DownloadedMediaKind::VideoAudio {
                                     format,
                                     duration_secs,
@@ -1934,7 +2147,7 @@ async fn download_message_media(
             let _ = std::fs::set_permissions(&canon_file, std::fs::Permissions::from_mode(0o444));
         }
         media.push(DownloadedMedia {
-            path: PathBuf::from(chosen_path),
+            path: Some(PathBuf::from(chosen_path)),
             kind,
         });
     }
@@ -1950,6 +2163,7 @@ fn resolve_effective_incoming_text(
     has_images: bool,
     has_videos: bool,
     has_files: bool,
+    has_records: bool,
     has_quote: bool,
 ) -> String {
     if !incoming_text.trim().is_empty() {
@@ -1966,6 +2180,9 @@ fn resolve_effective_incoming_text(
     }
     if has_files {
         return "[文件]".to_string();
+    }
+    if has_records {
+        return "[语音]".to_string();
     }
     if is_at_bot {
         if has_quote {
@@ -4492,6 +4709,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         incoming.has_images,
         incoming.has_videos,
         incoming.has_files,
+        incoming.has_records,
         quoted.is_some() || incoming.reply_msg_id.is_some(),
     );
 
@@ -6636,14 +6854,14 @@ async fn run_ask_core(
         .filter_map(|q| if q.has_visual_media() { q.msg_id } else { None })
         .collect();
     let mut media_guard: Option<TempMediaDir> = None;
-    let mut attached_images: Vec<(String, PathBuf)> = Vec::new();
+    let mut attached_media: Vec<(bool, DownloadedMedia)> = Vec::new();
     if !quoted_img_msg_ids.is_empty() || !incoming_img_msg_ids.is_empty() || guest_scope.is_some() {
         if let Ok(guard) = TempMediaDir::new() {
             for qid in quoted_img_msg_ids {
-                if attached_images.len() >= MAX_TURN_ATTACHMENTS {
+                if attached_media.len() >= MAX_TURN_ATTACHMENTS {
                     break;
                 }
-                let rem = MAX_TURN_ATTACHMENTS - attached_images.len();
+                let rem = MAX_TURN_ATTACHMENTS - attached_media.len();
                 let items = download_message_media(
                     qid,
                     &guard.path().join("quoted"),
@@ -6652,71 +6870,16 @@ async fn run_ask_core(
                 )
                 .await;
                 for item in items {
-                    if !attached_images.iter().any(|(_, existing)| existing == &item.path) {
-                        let label = match item.kind {
-                            DownloadedMediaKind::AnimatedImage { sampled, total }
-                                if sampled > 0 && total > 0 =>
-                            {
-                                format!("引用动图抽帧(共{total}帧，已按时间序抽{sampled}帧拼图)")
-                            }
-                            DownloadedMediaKind::AnimatedImage { .. } => "引用动图抽帧拼图".to_string(),
-                            DownloadedMediaKind::VideoFrames {
-                                sampled,
-                                duration_secs,
-                            } if sampled > 0 && duration_secs > 0.0 => {
-                                format!("引用视频切片(时长约{duration_secs:.1}秒，已按时间序抽{sampled}帧拼图)")
-                            }
-                            DownloadedMediaKind::VideoFrames { .. } => "引用视频切片拼图".to_string(),
-                            DownloadedMediaKind::VideoAudio {
-                                format,
-                                duration_secs,
-                            } => {
-                                let dur = duration_secs
-                                    .map(format_audio_duration)
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| format!("，时长约{s}"))
-                                    .unwrap_or_default();
-                                format!("引用视频音轨({format}{dur}，已通过隔离沙箱校验，请调用read_file直接收听)")
-                            }
-                            DownloadedMediaKind::SandboxedDoc {
-                                file_name,
-                                doc_kind,
-                                chars,
-                                pages,
-                            } => match pages {
-                                Some(p) => format!("引用文档「{file_name}」沙箱提取文本({doc_kind}，共{p}页，约{chars}字)"),
-                                None => format!("引用文档「{file_name}」沙箱提取文本({doc_kind}，约{chars}字)"),
-                            },
-                            DownloadedMediaKind::SandboxedPdf {
-                                file_name,
-                                pages,
-                                likely_scanned,
-                            } => {
-                                let pinfo = pages.map(|p| format!("共{p}页，")).unwrap_or_default();
-                                if likely_scanned {
-                                    format!("引用PDF「{file_name}」({pinfo}疑似扫描件，建议直接read_file查看)")
-                                } else {
-                                    format!("引用PDF「{file_name}」({pinfo}安全校验原PDF，看图表/排版可直接read_file)")
-                                }
-                            }
-                            DownloadedMediaKind::SandboxedImage { file_name } => {
-                                format!("引用文档图片「{file_name}」")
-                            }
-                            DownloadedMediaKind::SandboxedAudio {
-                                file_name,
-                                format,
-                                duration_secs,
-                            } => {
-                                let dur = duration_secs
-                                    .map(format_audio_duration)
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| format!("，时长约{s}"))
-                                    .unwrap_or_default();
-                                format!("引用音频「{file_name}」({format}{dur}，已通过隔离沙箱校验，请调用read_file直接收听)")
-                            }
-                            DownloadedMediaKind::Image => "引用图片".to_string(),
-                        };
-                        attached_images.push((label, item.path));
+                    let is_dup = match &item.path {
+                        Some(p) => attached_media
+                            .iter()
+                            .any(|(_, existing)| existing.path.as_ref() == Some(p)),
+                        None => attached_media
+                            .iter()
+                            .any(|(q, existing)| *q && existing.kind == item.kind),
+                    };
+                    if !is_dup {
+                        attached_media.push((true, item));
                     }
                 }
                 if is_cancelled(&cancel_rx) {
@@ -6727,10 +6890,10 @@ async fn run_ask_core(
                 return;
             }
             for &img_msg_id in incoming_img_msg_ids {
-                if attached_images.len() >= MAX_TURN_ATTACHMENTS {
+                if attached_media.len() >= MAX_TURN_ATTACHMENTS {
                     break;
                 }
-                let rem = MAX_TURN_ATTACHMENTS - attached_images.len();
+                let rem = MAX_TURN_ATTACHMENTS - attached_media.len();
                 let items = download_message_media(
                     img_msg_id,
                     &guard.path().join("incoming"),
@@ -6739,77 +6902,16 @@ async fn run_ask_core(
                 )
                 .await;
                 for item in items {
-                    if !attached_images.iter().any(|(_, existing)| existing == &item.path) {
-                        let label = match item.kind {
-                            DownloadedMediaKind::AnimatedImage { sampled, total }
-                                if sampled > 0 && total > 0 =>
-                            {
-                                format!("当前消息动图抽帧(共{total}帧，已按时间序抽{sampled}帧拼图)")
-                            }
-                            DownloadedMediaKind::AnimatedImage { .. } => {
-                                "当前消息动图抽帧拼图".to_string()
-                            }
-                            DownloadedMediaKind::VideoFrames {
-                                sampled,
-                                duration_secs,
-                            } if sampled > 0 && duration_secs > 0.0 => {
-                                format!(
-                                    "当前消息视频切片(时长约{duration_secs:.1}秒，已按时间序抽{sampled}帧拼图)"
-                                )
-                            }
-                            DownloadedMediaKind::VideoFrames { .. } => {
-                                "当前消息视频切片拼图".to_string()
-                            }
-                            DownloadedMediaKind::VideoAudio {
-                                format,
-                                duration_secs,
-                            } => {
-                                let dur = duration_secs
-                                    .map(format_audio_duration)
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| format!("，时长约{s}"))
-                                    .unwrap_or_default();
-                                format!("当前消息视频音轨({format}{dur}，已通过隔离沙箱校验，请调用read_file直接收听)")
-                            }
-                            DownloadedMediaKind::SandboxedDoc {
-                                file_name,
-                                doc_kind,
-                                chars,
-                                pages,
-                            } => match pages {
-                                Some(p) => format!("当前消息文档「{file_name}」沙箱提取文本({doc_kind}，共{p}页，约{chars}字)"),
-                                None => format!("当前消息文档「{file_name}」沙箱提取文本({doc_kind}，约{chars}字)"),
-                            },
-                            DownloadedMediaKind::SandboxedPdf {
-                                file_name,
-                                pages,
-                                likely_scanned,
-                            } => {
-                                let pinfo = pages.map(|p| format!("共{p}页，")).unwrap_or_default();
-                                if likely_scanned {
-                                    format!("当前消息PDF「{file_name}」({pinfo}疑似扫描件，建议直接read_file查看)")
-                                } else {
-                                    format!("当前消息PDF「{file_name}」({pinfo}安全校验原PDF，看图表/排版可直接read_file)")
-                                }
-                            }
-                            DownloadedMediaKind::SandboxedImage { file_name } => {
-                                format!("当前消息文档图片「{file_name}」")
-                            }
-                            DownloadedMediaKind::SandboxedAudio {
-                                file_name,
-                                format,
-                                duration_secs,
-                            } => {
-                                let dur = duration_secs
-                                    .map(format_audio_duration)
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| format!("，时长约{s}"))
-                                    .unwrap_or_default();
-                                format!("当前消息音频「{file_name}」({format}{dur}，已通过隔离沙箱校验，请调用read_file直接收听)")
-                            }
-                            DownloadedMediaKind::Image => "当前消息图片".to_string(),
-                        };
-                        attached_images.push((label, item.path));
+                    let is_dup = match &item.path {
+                        Some(p) => attached_media
+                            .iter()
+                            .any(|(_, existing)| existing.path.as_ref() == Some(p)),
+                        None => attached_media
+                            .iter()
+                            .any(|(q, existing)| !*q && existing.kind == item.kind),
+                    };
+                    if !is_dup {
+                        attached_media.push((false, item));
                     }
                 }
                 if is_cancelled(&cancel_rx) {
@@ -6819,7 +6921,8 @@ async fn run_ask_core(
             if is_cancelled(&cancel_rx) {
                 return;
             }
-            if !attached_images.is_empty() || guest_scope.is_some() {
+            let has_local_media_files = attached_media.iter().any(|(_, m)| m.path.is_some());
+            if has_local_media_files || guest_scope.is_some() {
                 guard.lock_readonly();
                 media_guard = Some(guard);
             }
@@ -6887,10 +6990,15 @@ async fn run_ask_core(
             model_prompt.push_str(&format!("[{prefix}{id_tag} | 原发送者: {who}]: {}\n", q.text));
         }
     }
-    if !attached_images.is_empty() {
-        model_prompt.push_str("[已附带本轮/引用消息中的图片、视频切片、沙箱文档或音频（动图与3级以内视频已自动抽帧拼图且删原视频；<=10分钟/20MB短视频有声时会同步抽取经隔离沙箱校验的音轨；<=20MB常见文档已自动经由断网隔离容器沙箱校验并提取纯文本且删原危险二进制；<=20MB/20分钟常见音频已自动通过隔离沙箱校验，可直接用 read_file 收听；对话结束后所有临时文件自动清理），请先调用 read_file 查看或收听内容后再回答]\n");
-        for (label, path) in &attached_images {
-            model_prompt.push_str(&format!("- [{label}] {}\n", path.display()));
+    if !attached_media.is_empty() {
+        let has_local_files = attached_media.iter().any(|(_, m)| m.path.is_some());
+        if has_local_files {
+            model_prompt.push_str("[已附带本轮/引用消息中的图片、视频切片、沙箱文档、音频或QQ语音（动图与3级以内视频已自动抽帧拼图且删原视频；<=10分钟/20MB短视频有声时会同步抽取经隔离沙箱校验的音轨；<=20MB常见文档已自动经由断网隔离容器沙箱校验并提取纯文本且删原危险二进制；<=20MB/20分钟常见音频已自动通过隔离沙箱校验；QQ语音条已同步通过隔离沙箱转码为原生音频并附带QQ官方语音转文字参考，可直接用 read_file 结合转文字收听；对话结束后所有临时文件自动清理），请先调用 read_file 查看或收听内容后再回答]\n");
+        } else {
+            model_prompt.push_str("[已附带本轮/引用QQ语音条的官方语音转文字参考，请结合内容回答]\n");
+        }
+        for (is_quoted, item) in &attached_media {
+            model_prompt.push_str(&format_downloaded_media_entry(*is_quoted, item));
         }
     }
     let qqscope_bin = ctx.cfg.qqscope_bin();
@@ -6946,11 +7054,11 @@ async fn run_ask_core(
         );
         if scope.is_group() {
             model_prompt.push_str(&format!(
-                "[本轮可用的当前群工具（仅限当前群，禁止跨会话或主动发消息）：\n命令前缀：{qqscope_disp} --scope {scope_arg} --media-dir {dir_disp}\n子命令：history [--limit N] [--since 2h|7d|YYYY-MM-DD] [--until ...] [--before <消息ID>] [--after <消息ID>] [--order asc|desc] [--max-pages N] [--expand-reply] [--expand-forward] [--cache-only] [--refresh]（支持按时间或 --before <oldest_id> 持续向更早往期历史翻页，单次最多200条/50页） | sync [--limit N] [--since 7d|YYYY-MM-DD] [--max-pages N] [--status]（增量拉取当前群往期历史消息到本地缓存，单次最多5000条/100页，--status 查看当前群缓存覆盖范围与是否已拉到最早） | search \"<关键词>\" [--sender QQ] [--since ...] [--until ...] [--limit N] [--context N] [--regex] [--sync] [--max-pages N] | members [--query 关键词] | essence [-q 关键词] [--sender QQ] [--operator QQ] [--limit N] [--offset N] [--order desc|asc]（查看或检索本群精华消息） | files [-q 关键词] [--folder \"<文件夹名或folder_id>\"] [--all-folders] [--limit N]（只读查看或检索本群群文件列表与子文件夹） | file-get <file_id> [--folder \"<folder_id>\"]（下载并经由断网隔离容器沙箱安全校验/提取本群<=20MB常见文档或<=20MB/20分钟常见音频：PDF/docx/xlsx/pptx/doc/rtf/odt/epub/常见纯文本代码/图片/mp3·m4a·wav·ogg·flac·aac·opus，请优先传 files 返回的 file_id，单轮与download共最多5个文件且音频最多2个，原危险二进制即删、对话结束后所有临时文件自动清空，后用 read_file 查看或直接收听） | msg <消息ID> | forward <消息ID> [--depth 3]（展开本群最多3层嵌套合并转发） | download <消息ID>（下载本群历史/精华图片、3级以内转发/直发视频切片与<=10分钟/20MB短视频音轨、<=20MB消息文档附件及<=20MB/20分钟常见音频附件——经断网隔离容器沙箱校验，文档提取纯文本、视频音轨与音频附件可直接用 read_file 收听，单轮最多2个音频，原视频与危险二进制即删、对话结束全清） | react <消息ID> <表情或QQ表情ID> [--unset]（主动给本群消息贴或取消表情回应，支持单个Unicode emoji如 ㊗️ 👍 ✨ 或QQ表情ID如 76，单轮最多3次） | escalate --list / escalate --topic \"<短主题>\" --summary \"<诉求与受限原因>\" [--reason \"<补充理由>\"] [--requester \"<提出人>\"] [--msg-id <消息ID>]（遇到真正合理、安全边界内可评估且此前未提过的权限或新能力诉求时使用：先用 --list 查重，不要把玩梗起哄、恶搞或明显越权/索要宿主机隐私的请求往上递；提交时会自动检测{owner_name}是否在当前群——在群里会提示你直接在回复中用 [at:...] 喊他，不在当前群则自动私聊递交审批单）\n公网只读网页抓取工具（支持公众号/网页正文，自动拦截内网地址）：{webscope_disp} fetch \"<http(s)://URL>\" [--raw] [--max-chars 12000] | {webscope_disp} head \"<http(s)://URL>\"\nB站只读查询、看画面与听视频工具（遇到B站BV号或链接想看字幕/评论/AI总结、免登录雪碧图抽帧看画面或听正片内容时使用，frames 单轮最多3次、audio 支持<=20分钟视频单轮最多2个，生成后用 read_file 查看或收听）：{biliscope_disp} --media-dir {dir_disp} video \"<BV号或URL>\" [--subtitle] [--comments] [--ai] | {biliscope_disp} --media-dir {dir_disp} frames \"<BV号或URL>\" [--count 9] | {biliscope_disp} --media-dir {dir_disp} audio \"<BV号或URL>\" | {biliscope_disp} --media-dir {dir_disp} search \"<关键词>\" [--type video|user] | user \"<UID或昵称>\" | user-videos \"<UID或昵称>\" | hot | rank\n小红书零登录只读看帖与无水印看图工具（遇到小红书/xhslink分享链接时使用，单轮最多下载2篇、每篇最多6张图，下载后用 read_file 看图）：{xhsscope_disp} --media-dir {dir_disp} info \"<小红书URL或分享文案>\" | {xhsscope_disp} --media-dir {dir_disp} download \"<小红书URL或分享文案>\" [--index \"1-4\"]\nX/Twitter 零登录只读看推文与配图工具（遇到 x.com/twitter.com 推文链接时使用，单轮最多下载2条、每条最多6张图，下载后用 read_file 看图）：{xscope_disp} --media-dir {dir_disp} info \"<X/Twitter链接或推文ID>\" | {xscope_disp} --media-dir {dir_disp} download \"<X/Twitter链接或推文ID>\" [--index \"1-4\"] [--include-quote]\nLINUX DO 公开只读 RSS 工具（查看社区热帖/最新帖/开发/资源/灌水/羊毛板块，无需登录）：{linuxdoscope_disp} feed <top|latest|develop|resource|gossip|general|welfare> [--limit 10]\n{img_gen_hint}{guest_skills_hint}]\n"
+                "[本轮可用的当前群工具（仅限当前群，禁止跨会话或主动发消息）：\n命令前缀：{qqscope_disp} --scope {scope_arg} --media-dir {dir_disp}\n子命令：history [--limit N] [--since 2h|7d|YYYY-MM-DD] [--until ...] [--before <消息ID>] [--after <消息ID>] [--order asc|desc] [--max-pages N] [--expand-reply] [--expand-forward] [--cache-only] [--refresh]（支持按时间或 --before <oldest_id> 持续向更早往期历史翻页，单次最多200条/50页） | sync [--limit N] [--since 7d|YYYY-MM-DD] [--max-pages N] [--status]（增量拉取当前群往期历史消息到本地缓存，单次最多5000条/100页，--status 查看当前群缓存覆盖范围与是否已拉到最早） | search \"<关键词>\" [--sender QQ] [--since ...] [--until ...] [--limit N] [--context N] [--regex] [--sync] [--max-pages N] | members [--query 关键词] | essence [-q 关键词] [--sender QQ] [--operator QQ] [--limit N] [--offset N] [--order desc|asc]（查看或检索本群精华消息） | files [-q 关键词] [--folder \"<文件夹名或folder_id>\"] [--all-folders] [--limit N]（只读查看或检索本群群文件列表与子文件夹） | file-get <file_id> [--folder \"<folder_id>\"]（下载并经由断网隔离容器沙箱安全校验/提取本群<=20MB常见文档或<=20MB/20分钟常见音频：PDF/docx/xlsx/pptx/doc/rtf/odt/epub/常见纯文本代码/图片/mp3·m4a·wav·ogg·flac·aac·opus，请优先传 files 返回的 file_id，单轮与download共最多5个文件且音频最多2个，原危险二进制即删、对话结束后所有临时文件自动清空，后用 read_file 查看或直接收听） | msg <消息ID> | forward <消息ID> [--depth 3]（展开本群最多3层嵌套合并转发） | download <消息ID>（下载本群历史/精华图片、3级以内转发/直发视频切片与<=10分钟/20MB短视频音轨、QQ语音条原生转码音频+官方语音转文字、<=20MB消息文档附件及<=20MB/20分钟常见音频附件——经断网隔离容器沙箱校验，文档提取纯文本、视频音轨/语音条与音频附件可直接用 read_file 收听，单轮最多2个音频，原视频与危险二进制即删、对话结束全清） | react <消息ID> <表情或QQ表情ID> [--unset]（主动给本群消息贴或取消表情回应，支持单个Unicode emoji如 ㊗️ 👍 ✨ 或QQ表情ID如 76，单轮最多3次） | escalate --list / escalate --topic \"<短主题>\" --summary \"<诉求与受限原因>\" [--reason \"<补充理由>\"] [--requester \"<提出人>\"] [--msg-id <消息ID>]（遇到真正合理、安全边界内可评估且此前未提过的权限或新能力诉求时使用：先用 --list 查重，不要把玩梗起哄、恶搞或明显越权/索要宿主机隐私的请求往上递；提交时会自动检测{owner_name}是否在当前群——在群里会提示你直接在回复中用 [at:...] 喊他，不在当前群则自动私聊递交审批单）\n公网只读网页抓取工具（支持公众号/网页正文，自动拦截内网地址）：{webscope_disp} fetch \"<http(s)://URL>\" [--raw] [--max-chars 12000] | {webscope_disp} head \"<http(s)://URL>\"\nB站只读查询、看画面与听视频工具（遇到B站BV号或链接想看字幕/评论/AI总结、免登录雪碧图抽帧看画面或听正片内容时使用，frames 单轮最多3次、audio 支持<=20分钟视频单轮最多2个，生成后用 read_file 查看或收听）：{biliscope_disp} --media-dir {dir_disp} video \"<BV号或URL>\" [--subtitle] [--comments] [--ai] | {biliscope_disp} --media-dir {dir_disp} frames \"<BV号或URL>\" [--count 9] | {biliscope_disp} --media-dir {dir_disp} audio \"<BV号或URL>\" | {biliscope_disp} --media-dir {dir_disp} search \"<关键词>\" [--type video|user] | user \"<UID或昵称>\" | user-videos \"<UID或昵称>\" | hot | rank\n小红书零登录只读看帖与无水印看图工具（遇到小红书/xhslink分享链接时使用，单轮最多下载2篇、每篇最多6张图，下载后用 read_file 看图）：{xhsscope_disp} --media-dir {dir_disp} info \"<小红书URL或分享文案>\" | {xhsscope_disp} --media-dir {dir_disp} download \"<小红书URL或分享文案>\" [--index \"1-4\"]\nX/Twitter 零登录只读看推文与配图工具（遇到 x.com/twitter.com 推文链接时使用，单轮最多下载2条、每条最多6张图，下载后用 read_file 看图）：{xscope_disp} --media-dir {dir_disp} info \"<X/Twitter链接或推文ID>\" | {xscope_disp} --media-dir {dir_disp} download \"<X/Twitter链接或推文ID>\" [--index \"1-4\"] [--include-quote]\nLINUX DO 公开只读 RSS 工具（查看社区热帖/最新帖/开发/资源/灌水/羊毛板块，无需登录）：{linuxdoscope_disp} feed <top|latest|develop|resource|gossip|general|welfare> [--limit 10]\n{img_gen_hint}{guest_skills_hint}]\n"
             ));
         } else {
             model_prompt.push_str(&format!(
-                "[本轮可用的当前私聊只读查询工具（仅限当前私聊，禁止跨会话或主动发消息）：\n命令前缀：{qqscope_disp} --scope {scope_arg} --media-dir {dir_disp}\n子命令：history [--limit N] [--since 2h|7d|YYYY-MM-DD] [--until ...] [--before <消息ID>] [--after <消息ID>] [--order asc|desc] [--max-pages N] [--expand-reply] [--expand-forward] [--cache-only] [--refresh]（支持按时间或 --before <oldest_id> 持续向更早往期历史翻页，单次最多200条/50页） | sync [--limit N] [--since 7d|YYYY-MM-DD] [--max-pages N] [--status]（增量拉取当前私聊往期历史消息到本地缓存，单次最多5000条/100页，--status 查看当前私聊缓存覆盖范围与是否已拉到最早） | search \"<关键词>\" [--since ...] [--until ...] [--limit N] [--context N] [--regex] [--sync] [--max-pages N] | msg <消息ID> | forward <消息ID> [--depth 3]（展开当前私聊最多3层嵌套合并转发） | download <消息ID>（下载当前私聊历史图片、3级以内转发/直发视频切片与<=10分钟/20MB短视频音轨、<=20MB常见文档及<=20MB/20分钟常见音频附件：PDF/docx/xlsx/pptx/doc/rtf/odt/epub/常见纯文本代码/图片/mp3·m4a·wav·ogg·flac·aac·opus，经断网隔离容器沙箱校验，文档提取纯文本、视频音轨与音频附件可直接用 read_file 收听，单轮最多5个文件且音频最多2个，原视频与危险二进制即删、对话结束全清） | escalate --list / escalate --topic \"<短主题>\" --summary \"<诉求与受限原因>\" [--reason \"<补充理由>\"] [--requester \"<提出人>\"] [--msg-id <消息ID>]（遇到真正合理、安全边界内可评估且此前未提过的权限或新能力诉求时使用：先用 --list 查重，不要把玩梗起哄、恶搞或明显越权/索要宿主机隐私的请求往上递；私聊里确认提交会自动私聊给{owner_name}递交审批单）\n公网只读网页抓取工具（支持公众号/网页正文，自动拦截内网地址）：{webscope_disp} fetch \"<http(s)://URL>\" [--raw] [--max-chars 12000] | {webscope_disp} head \"<http(s)://URL>\"\nB站只读查询、看画面与听视频工具（遇到B站BV号或链接想看字幕/评论/AI总结、免登录雪碧图抽帧看画面或听正片内容时使用，frames 单轮最多3次、audio 支持<=20分钟视频单轮最多2个，生成后用 read_file 查看或收听）：{biliscope_disp} --media-dir {dir_disp} video \"<BV号或URL>\" [--subtitle] [--comments] [--ai] | {biliscope_disp} --media-dir {dir_disp} frames \"<BV号或URL>\" [--count 9] | {biliscope_disp} --media-dir {dir_disp} audio \"<BV号或URL>\" | {biliscope_disp} --media-dir {dir_disp} search \"<关键词>\" [--type video|user] | user \"<UID或昵称>\" | user-videos \"<UID或昵称>\" | hot | rank\n小红书零登录只读看帖与无水印看图工具（遇到小红书/xhslink分享链接时使用，单轮最多下载2篇、每篇最多6张图，下载后用 read_file 看图）：{xhsscope_disp} --media-dir {dir_disp} info \"<小红书URL或分享文案>\" | {xhsscope_disp} --media-dir {dir_disp} download \"<小红书URL或分享文案>\" [--index \"1-4\"]\nX/Twitter 零登录只读看推文与配图工具（遇到 x.com/twitter.com 推文链接时使用，单轮最多下载2条、每条最多6张图，下载后用 read_file 看图）：{xscope_disp} --media-dir {dir_disp} info \"<X/Twitter链接或推文ID>\" | {xscope_disp} --media-dir {dir_disp} download \"<X/Twitter链接或推文ID>\" [--index \"1-4\"] [--include-quote]\nLINUX DO 公开只读 RSS 工具（查看社区热帖/最新帖/开发/资源/灌水/羊毛板块，无需登录）：{linuxdoscope_disp} feed <top|latest|develop|resource|gossip|general|welfare> [--limit 10]\n{img_gen_hint}{guest_skills_hint}]\n"
+                "[本轮可用的当前私聊只读查询工具（仅限当前私聊，禁止跨会话或主动发消息）：\n命令前缀：{qqscope_disp} --scope {scope_arg} --media-dir {dir_disp}\n子命令：history [--limit N] [--since 2h|7d|YYYY-MM-DD] [--until ...] [--before <消息ID>] [--after <消息ID>] [--order asc|desc] [--max-pages N] [--expand-reply] [--expand-forward] [--cache-only] [--refresh]（支持按时间或 --before <oldest_id> 持续向更早往期历史翻页，单次最多200条/50页） | sync [--limit N] [--since 7d|YYYY-MM-DD] [--max-pages N] [--status]（增量拉取当前私聊往期历史消息到本地缓存，单次最多5000条/100页，--status 查看当前私聊缓存覆盖范围与是否已拉到最早） | search \"<关键词>\" [--since ...] [--until ...] [--limit N] [--context N] [--regex] [--sync] [--max-pages N] | msg <消息ID> | forward <消息ID> [--depth 3]（展开当前私聊最多3层嵌套合并转发） | download <消息ID>（下载当前私聊历史图片、3级以内转发/直发视频切片与<=10分钟/20MB短视频音轨、QQ语音条原生转码音频+官方语音转文字、<=20MB常见文档及<=20MB/20分钟常见音频附件：PDF/docx/xlsx/pptx/doc/rtf/odt/epub/常见纯文本代码/图片/mp3·m4a·wav·ogg·flac·aac·opus，经断网隔离容器沙箱校验，文档提取纯文本、视频音轨/语音条与音频附件可直接用 read_file 收听，单轮最多5个文件且音频最多2个，原视频与危险二进制即删、对话结束全清） | escalate --list / escalate --topic \"<短主题>\" --summary \"<诉求与受限原因>\" [--reason \"<补充理由>\"] [--requester \"<提出人>\"] [--msg-id <消息ID>]（遇到真正合理、安全边界内可评估且此前未提过的权限或新能力诉求时使用：先用 --list 查重，不要把玩梗起哄、恶搞或明显越权/索要宿主机隐私的请求往上递；私聊里确认提交会自动私聊给{owner_name}递交审批单）\n公网只读网页抓取工具（支持公众号/网页正文，自动拦截内网地址）：{webscope_disp} fetch \"<http(s)://URL>\" [--raw] [--max-chars 12000] | {webscope_disp} head \"<http(s)://URL>\"\nB站只读查询、看画面与听视频工具（遇到B站BV号或链接想看字幕/评论/AI总结、免登录雪碧图抽帧看画面或听正片内容时使用，frames 单轮最多3次、audio 支持<=20分钟视频单轮最多2个，生成后用 read_file 查看或收听）：{biliscope_disp} --media-dir {dir_disp} video \"<BV号或URL>\" [--subtitle] [--comments] [--ai] | {biliscope_disp} --media-dir {dir_disp} frames \"<BV号或URL>\" [--count 9] | {biliscope_disp} --media-dir {dir_disp} audio \"<BV号或URL>\" | {biliscope_disp} --media-dir {dir_disp} search \"<关键词>\" [--type video|user] | user \"<UID或昵称>\" | user-videos \"<UID或昵称>\" | hot | rank\n小红书零登录只读看帖与无水印看图工具（遇到小红书/xhslink分享链接时使用，单轮最多下载2篇、每篇最多6张图，下载后用 read_file 看图）：{xhsscope_disp} --media-dir {dir_disp} info \"<小红书URL或分享文案>\" | {xhsscope_disp} --media-dir {dir_disp} download \"<小红书URL或分享文案>\" [--index \"1-4\"]\nX/Twitter 零登录只读看推文与配图工具（遇到 x.com/twitter.com 推文链接时使用，单轮最多下载2条、每条最多6张图，下载后用 read_file 看图）：{xscope_disp} --media-dir {dir_disp} info \"<X/Twitter链接或推文ID>\" | {xscope_disp} --media-dir {dir_disp} download \"<X/Twitter链接或推文ID>\" [--index \"1-4\"] [--include-quote]\nLINUX DO 公开只读 RSS 工具（查看社区热帖/最新帖/开发/资源/灌水/羊毛板块，无需登录）：{linuxdoscope_disp} feed <top|latest|develop|resource|gossip|general|welfare> [--limit 10]\n{img_gen_hint}{guest_skills_hint}]\n"
             ));
         }
     }
@@ -8379,30 +8487,34 @@ mod tests {
 
     #[test]
     fn resolves_empty_text_when_mentioning_bot_with_or_without_quote() {
-        let quoted_at = resolve_effective_incoming_text("   ", true, false, false, false, false, true);
+        let quoted_at = resolve_effective_incoming_text("   ", true, false, false, false, false, false, true);
         assert_eq!(
             parse_incoming(true, true, false, &quoted_at),
             Some(Command::Ask("[引用了上述消息并仅 @ 了你，未附带额外文字]".into()))
         );
 
-        let bare_at = resolve_effective_incoming_text("", true, false, false, false, false, false);
+        let bare_at = resolve_effective_incoming_text("", true, false, false, false, false, false, false);
         assert_eq!(
             parse_incoming(true, true, false, &bare_at),
             Some(Command::Ask("[仅 @ 了你，未附带文字]".into()))
         );
 
-        let no_at_empty = resolve_effective_incoming_text("  ", false, false, false, false, false, true);
+        let no_at_empty = resolve_effective_incoming_text("  ", false, false, false, false, false, false, true);
         assert_eq!(parse_incoming(true, false, false, &no_at_empty), None);
 
-        let direct_video = resolve_effective_incoming_text("", false, false, false, true, false, false);
+        let direct_video = resolve_effective_incoming_text("", false, false, false, true, false, false, false);
         assert_eq!(direct_video, "[视频]");
         assert!(is_media_placeholder_text(&direct_video));
 
-        let direct_file = resolve_effective_incoming_text("", false, false, false, false, true, false);
+        let direct_file = resolve_effective_incoming_text("", false, false, false, false, true, false, false);
         assert_eq!(direct_file, "[文件]");
         assert!(is_media_placeholder_text(&direct_file));
 
-        let normal = resolve_effective_incoming_text("帮我看下", true, false, false, false, false, true);
+        let direct_record = resolve_effective_incoming_text("", false, false, false, false, false, true, false);
+        assert_eq!(direct_record, "[语音]");
+        assert!(is_media_placeholder_text(&direct_record));
+
+        let normal = resolve_effective_incoming_text("帮我看下", true, false, false, false, false, false, true);
         assert_eq!(
             parse_incoming(true, true, false, &normal),
             Some(Command::Ask("帮我看下".into()))
@@ -8410,7 +8522,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_quoted_video_file_and_forward_visual_media() {
+    fn detects_quoted_video_file_record_and_forward_visual_media() {
         let video_payload = serde_json::json!({
             "message_id": 100000010,
             "user_id": 100000002i64,
@@ -8423,6 +8535,7 @@ mod tests {
         assert!(!q.has_images);
         assert!(q.has_videos);
         assert!(!q.has_files);
+        assert!(!q.has_records);
         assert!(q.has_visual_media());
         assert_eq!(q.text, "[视频]");
 
@@ -8438,13 +8551,58 @@ mod tests {
         assert!(!qf.has_images);
         assert!(!qf.has_videos);
         assert!(qf.has_files);
+        assert!(!qf.has_records);
         assert!(qf.has_visual_media());
         assert_eq!(qf.text, "[文件]");
+
+        let record_payload = serde_json::json!({
+            "message_id": 100000012,
+            "user_id": 100000002i64,
+            "sender": { "user_id": 100000002i64, "nickname": "Bob" },
+            "message": [
+                { "type": "record", "data": { "file": "voice.amr" } }
+            ]
+        });
+        let qr = parse_quoted_from_data(&record_payload).unwrap();
+        assert!(!qr.has_images);
+        assert!(!qr.has_videos);
+        assert!(!qr.has_files);
+        assert!(qr.has_records);
+        assert!(qr.has_visual_media());
+        assert_eq!(qr.text, "[语音]");
 
         assert!(expanded_forward_has_visual_media("[合并转发 (3条):\n  Bob(100000002): [视频]\n]"));
         assert!(expanded_forward_has_visual_media("[合并转发 (1条):\n  A: [图片:动画表情]\n]"));
         assert!(expanded_forward_has_visual_media("[合并转发 (1条):\n  A: [文件:report.pdf]\n]"));
+        assert!(expanded_forward_has_visual_media("[合并转发 (1条):\n  A: [语音]\n]"));
         assert!(!expanded_forward_has_visual_media("[合并转发 (1条):\n  A: 纯文字\n]"));
+    }
+
+    #[test]
+    fn formats_dual_track_and_fallback_voice_record_prompt_entries() {
+        let dual = DownloadedMedia {
+            path: Some(PathBuf::from("/tmp/madoka-media/turn-1-1/incoming/rec_0/voice_0.mp3")),
+            kind: DownloadedMediaKind::VoiceRecord {
+                format: "mp3".to_string(),
+                duration_secs: Some(4.6),
+                transcript: Some("测试语音转文字内容".to_string()),
+            },
+        };
+        let dual_line = format_downloaded_media_entry(false, &dual);
+        assert!(dual_line.contains("当前消息语音(mp3，时长约4.6秒"));
+        assert!(dual_line.contains("voice_0.mp3"));
+        assert!(dual_line.contains("QQ官方语音转文字参考: 测试语音转文字内容"));
+
+        let text_only = DownloadedMedia {
+            path: None,
+            kind: DownloadedMediaKind::VoiceTranscriptOnly {
+                transcript: "仅转文字兜底内容".to_string(),
+            },
+        };
+        let text_line = format_downloaded_media_entry(true, &text_only);
+        assert!(text_line.contains("引用语音转文字"));
+        assert!(text_line.contains("仅转文字兜底内容"));
+        assert!(!text_line.contains("/tmp/"));
     }
 
     #[test]
@@ -8497,6 +8655,7 @@ mod tests {
             has_images: false,
             has_videos: false,
             has_files: false,
+            has_records: false,
             has_forward_visual_media: false,
             raw_data: None,
         };
@@ -8509,6 +8668,7 @@ mod tests {
             has_images: false,
             has_videos: false,
             has_files: false,
+            has_records: false,
             has_forward_visual_media: false,
             raw_data: None,
         };
@@ -9012,6 +9172,7 @@ mod tests {
             has_images: false,
             has_videos: false,
             has_files: false,
+            has_records: false,
             has_forward_visual_media: false,
             raw_data: None,
         };

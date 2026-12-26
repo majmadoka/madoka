@@ -728,6 +728,7 @@ def handle_download(
         "--depth",
         str(MAX_FORWARD_DEPTH),
         "--visual-only",
+        "--include-records",
         "--delete-raw-video",
         "--max-files",
         str(MAX_DOWNLOAD_IMAGES + rem_docs),
@@ -878,6 +879,58 @@ def handle_download(
             )
             docs_extracted += 1
             audios_extracted += 1
+            continue
+
+        if stype == "record_audio" and item.get("sandboxed"):
+            transcript_raw = item.get("transcript")
+            transcript = (
+                transcript_raw.replace("\x00", "").strip()[:2000]
+                if isinstance(transcript_raw, str) and transcript_raw.strip()
+                else None
+            )
+            if audios_extracted >= rem_audios or not path or not os.path.isfile(path):
+                if path and os.path.isfile(path) and os.path.realpath(path).startswith(out_dir_real + os.sep):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                if transcript:
+                    kept.append({"type": "record_text", "transcript": transcript})
+                continue
+            real_path = os.path.realpath(path)
+            if not real_path.startswith(out_dir_real + os.sep):
+                if transcript:
+                    kept.append({"type": "record_text", "transcript": transcript})
+                continue
+            fsize = os.path.getsize(real_path)
+            if fsize <= 0 or fsize > MAX_GROUP_FILE_BYTES:
+                try:
+                    os.unlink(real_path)
+                except OSError:
+                    pass
+                if transcript:
+                    kept.append({"type": "record_text", "transcript": transcript})
+                continue
+            os.chmod(real_path, 0o444)
+            entry_rec: Dict[str, Any] = {
+                "type": "record_audio",
+                "format": str(item.get("format") or "mp3"),
+                "duration_secs": item.get("duration_secs"),
+                "path": real_path,
+                "bytes": fsize,
+            }
+            if transcript:
+                entry_rec["transcript"] = transcript
+            kept.append(entry_rec)
+            audios_extracted += 1
+            continue
+
+        if stype == "record_text":
+            transcript_raw = item.get("transcript")
+            if isinstance(transcript_raw, str):
+                transcript = transcript_raw.replace("\x00", "").strip()[:2000]
+                if transcript:
+                    kept.append({"type": "record_text", "transcript": transcript})
             continue
 
         if stype == "video":
@@ -1039,6 +1092,17 @@ def handle_download(
             print(
                 f"{item['path']} (音频文件「{fname}」，格式={fmt}{dur_part}，已通过隔离沙箱安全校验，本轮结束后自动删除，请调用 read_file 直接收听)"
             )
+        elif item.get("type") == "record_audio":
+            fmt = str(item.get("format") or "mp3")
+            dur = _fmt_audio_duration(item.get("duration_secs"))
+            dur_part = f"，时长约{dur}" if dur else ""
+            print(
+                f"{item['path']} (QQ语音条，格式={fmt}{dur_part}，已通过隔离沙箱安全校验，本轮结束后自动删除，请调用 read_file 结合转文字一起收听)"
+            )
+            if item.get("transcript"):
+                print(f"  QQ官方语音转文字参考: {item['transcript']}")
+        elif item.get("type") == "record_text" and item.get("transcript"):
+            print(f"[QQ官方语音转文字参考]: {item['transcript']}")
         elif item.get("type") == "video_frames" and item.get("frames_path"):
             dur = float(item.get("duration_secs") or 0.0)
             sampled = _to_int(item.get("sampled_frames"))
