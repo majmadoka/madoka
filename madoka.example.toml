@@ -139,15 +139,21 @@ group_context_max_chars = 3000
 banter_groups = []
 # banter_prompt_path = "~/.madoka/BANTER.md"  # Optional hot-reloaded custom prompt override
 
+# Global default threshold for group long-reply auto-fold (hot-reloaded, 0 = disabled by default).
+# Unlisted groups inherit this value; per-group `[group_forward_thresholds]` or
+# `peers/group_<id>.toml` (`group_forward_threshold = 0` or `> 0`) overrides it.
+# group_forward_default_threshold = 200
+
 [group_context_limits]
 # "100000001" = 25
 
-# Per-group long reply auto-fold whitelist (hot-reloaded):
+# Per-group long reply auto-fold overrides (hot-reloaded):
 # Maps group ID -> minimum visible text char count to fold into a QQ merged
-# forward message (`send_group_forward_msg`). Unlisted groups or threshold = 0
-# keep normal plain bubbles.
+# forward message (`send_group_forward_msg`). Set to 0 to disable folding for
+# a specific group even when `group_forward_default_threshold > 0`.
 [group_forward_thresholds]
 # "100000001" = 100
+# "100000002" = 0
 
 # ---------------------------------------------------------------------------
 # 7.5 Per-User / Per-Group Standalone Profiles (`peers_dir`, hot-reloaded)

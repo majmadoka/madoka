@@ -1457,6 +1457,7 @@ def cmd_members(args: argparse.Namespace) -> None:
             m for m in members
             if q in str(m.get("nickname") or "").lower()
             or q in str(m.get("card") or "").lower()
+            or q in str(m.get("title") or "").lower()
             or q in str(m.get("user_id") or "")
         ]
     if args.json:
@@ -1467,7 +1468,9 @@ def cmd_members(args: argparse.Namespace) -> None:
         return
     for m in members:
         card = f" (群名片:{m['card']})" if m.get("card") else ""
-        print(f"{m.get('user_id')} | {m.get('nickname')}{card} | {m.get('role')}")
+        title_val = str(m.get("title") or "").strip()
+        title = f" [头衔:{title_val}]" if title_val else ""
+        print(f"{m.get('user_id')} | {m.get('nickname')}{card}{title} | {m.get('role')}")
 
 
 def cmd_user(args: argparse.Namespace) -> None:
