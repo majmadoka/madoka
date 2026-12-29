@@ -4058,7 +4058,7 @@ async fn handle_request(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<Reque
                 }
             } else if sub_type == "add" {
                 if flag.is_empty() || comment.is_empty() {
-                    if !ctx.cfg.group_join_rules.is_empty() && group_id > 0 {
+                    if ctx.cfg.has_group_join_rules_for_group(group_id) {
                         eprintln!(
                             "[group_join] push event missing flag/comment for group={group_id} user={user_id}, sweeping group system inbox"
                         );
@@ -4256,7 +4256,7 @@ async fn process_group_add_request(
     comment: &str,
     flag: &str,
 ) -> bool {
-    if flag.is_empty() || group_id <= 0 || ctx.cfg.group_join_rules.is_empty() {
+    if flag.is_empty() || !ctx.cfg.has_group_join_rules_for_group(group_id) {
         return false;
     }
 
@@ -4270,7 +4270,7 @@ async fn process_group_add_request(
         }
     }
 
-    let group_name = if ctx.cfg.group_join_rules_need_group_name() {
+    let group_name = if ctx.cfg.group_join_rules_need_group_name_for_group(group_id) {
         resolve_group_name_and_label(bot, group_id).await.0
     } else {
         None
@@ -4279,7 +4279,6 @@ async fn process_group_add_request(
     let Some(rule) = ctx
         .cfg
         .match_group_join_rule(group_id, group_name.as_deref(), comment)
-        .cloned()
     else {
         return false;
     };
@@ -4468,7 +4467,7 @@ async fn sweep_pending_group_join_requests_query(
 }
 
 async fn sweep_pending_group_join_requests(ctx: &Arc<AppCtx>, bot: &Arc<RuntimeBot>) {
-    if ctx.cfg.group_join_rules.is_empty() {
+    if !ctx.cfg.has_any_group_join_rules() {
         return;
     }
     let has_non_explicit = ctx
@@ -4618,13 +4617,14 @@ fn handle_notice(ctx: Arc<AppCtx>, event: Arc<NoticeEvent>) {
                 continue;
             }
             let is_media_only = slot.items.iter().all(|it| it.is_media_placeholder);
+            let (typing_extend_ms, typing_max_ms) = ctx.cfg.peer_debounce_typing_ms(status.user_id);
             if let Some(new_deadline) = apply_typing_signal_to_deadline(
                 now,
                 slot.first_at,
                 slot.deadline,
                 status.event_type,
-                ctx.cfg.debounce_typing_extend_ms,
-                ctx.cfg.debounce_typing_max_ms,
+                typing_extend_ms,
+                typing_max_ms,
                 is_media_only,
             ) {
                 slot.deadline = new_deadline;
@@ -7200,7 +7200,16 @@ async fn run_ask_core(
     if let (Some(scope), Some(guard)) = (guest_scope, media_guard.as_ref()) {
         let scope_arg = scope.as_arg();
         let dir_disp = guard.path().display();
-        let img_cooldown_secs = ctx.cfg.guest_image_gen_cooldown_secs();
+        let img_cooldown_secs = match scope {
+            GuestScope::Group(gid) => {
+                ctx.cfg
+                    .guest_image_gen_cooldown_secs_for_chat(true, Some(gid), 0)
+            }
+            GuestScope::Private(uid) => {
+                ctx.cfg
+                    .guest_image_gen_cooldown_secs_for_chat(false, None, uid)
+            }
+        };
         let img_cooldown_note = if img_cooldown_secs > 0 {
             if img_cooldown_secs % 60 == 0 {
                 format!(
@@ -7320,7 +7329,7 @@ async fn run_ask_core(
                     chat_key,
                     ignore_cursor,
                     limit,
-                    ctx.cfg.group_context_max_chars(),
+                    ctx.cfg.group_context_max_chars_for_group(gid),
                     i64::from(event.message_id),
                 );
                 if let Some(block) = format_group_context_block(&snap, !ignore_cursor) {

@@ -10,7 +10,8 @@ use crate::runtime::common::{
     resolve_success_response,
 };
 use crate::runtime::{
-    AgentError, AgentFuture, AgentReply, AgentRequest, AgentRuntime, RuntimeBackend, StreamChunk,
+    AgentError, AgentFuture, AgentReply, AgentRequest, AgentRuntime, GuestScope, RuntimeBackend,
+    StreamChunk,
 };
 use guest::guest_conversation_has_ephemeral_workspace;
 use guest::{
@@ -433,9 +434,18 @@ impl AgyRunner {
             } else {
                 cmd.env_remove("MADOKA_GUEST_SKILLS_DIR");
             }
+            let img_cooldown_secs = match guest_scope {
+                Some(GuestScope::Group(gid)) => self
+                    .cfg
+                    .guest_image_gen_cooldown_secs_for_chat(true, Some(gid), 0),
+                Some(GuestScope::Private(uid)) => self
+                    .cfg
+                    .guest_image_gen_cooldown_secs_for_chat(false, None, uid),
+                None => self.cfg.guest_image_gen_cooldown_secs(),
+            };
             cmd.env(
                 "MADOKA_GUEST_IMAGE_COOLDOWN_SECS",
-                self.cfg.guest_image_gen_cooldown_secs().to_string(),
+                img_cooldown_secs.to_string(),
             );
             cmd.env(
                 "MADOKA_GUEST_IMAGE_RATE_FILE",

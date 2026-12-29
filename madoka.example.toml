@@ -169,12 +169,17 @@ banter_groups = []
 #   system_prompt = """..."""          # Extra persona/instruction block injected for this chat
 #   system_prompt_path = "elder.md"    # Optional external prompt file (absolute, `~/...`, or relative to peers_dir)
 #   short_bubble = true                # Override short-bubble reply splitting for this user/group
+#   ignored = true                     # Ignore a private user (private_<id>.toml; never affects owner/full_access)
 #   banter = true                      # Per-group banter mode switch (group_<id>.toml)
 #   group_context_limit = 20           # Override group context history limit (group_<id>.toml)
-#   group_forward_threshold = 180      # Override group long-reply auto-fold threshold (group_<id>.toml)
+#   group_context_max_chars = 3000     # Override group context max injected chars (group_<id>.toml)
+#   group_forward_threshold = 180      # Override group long-reply auto-fold threshold (group_<id>.toml; 0 disables)
+#   guest_image_gen_cooldown_secs = 0  # Override guest AI image generation cooldown seconds for this chat (0 disables)
 #   debounce_text_ms = 1200            # Override text message debounce wait (ms)
 #   debounce_media_ms = 1500           # Override media/voice message debounce wait (ms)
 #   debounce_max_ms = 4000             # Override burst aggregation max cap (ms)
+#   debounce_typing_extend_ms = 5500   # Override private typing-indicator debounce extend (ms, private_<id>.toml)
+#   debounce_typing_max_ms = 20000     # Override private typing-indicator debounce max cap (ms, private_<id>.toml)
 #
 # Optional per-group proactive banter reply (only takes effect when BOTH `banter = true`
 # AND `[proactive_reply] enabled = true` are set in `group_<group_id>.toml`):
@@ -184,6 +189,16 @@ banter_groups = []
 #   max_staleness = 20                 # Abort immediately if > N newer group messages arrive after the chosen target
 #   context_messages = 50              # Recent group messages fetched as context when triggered
 #   model = "gemini-helium-low"        # Optional dedicated model/thinking override for proactive banter mode
+#
+# Optional per-group automated join moderation rules (hot-reloaded in `group_<group_id>.toml`;
+# `groups` can be omitted because rules inside `group_<id>.toml` automatically apply only to that group):
+#   [[join_rules]]
+#   name = "approve-valid-keyword"
+#   contains_all = ["passphrase"]
+#   action = "approve"                 # "approve" | "reject" | "hold"
+#   delay_secs = 0
+#   reason = ""
+#   notify_owners = false
 
 # ---------------------------------------------------------------------------
 # 8. Read-Only Group Repository Inspection (reposcope)

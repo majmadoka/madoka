@@ -1357,19 +1357,31 @@ pub struct PeerProfile {
     #[serde(default)]
     pub short_bubble: Option<bool>,
     #[serde(default)]
+    pub ignored: Option<bool>,
+    #[serde(default)]
     pub banter: Option<bool>,
     #[serde(default)]
     pub proactive_reply: Option<ProactiveReplyConfig>,
     #[serde(default)]
     pub group_context_limit: Option<usize>,
     #[serde(default)]
+    pub group_context_max_chars: Option<usize>,
+    #[serde(default)]
     pub group_forward_threshold: Option<usize>,
+    #[serde(default)]
+    pub guest_image_gen_cooldown_secs: Option<u64>,
     #[serde(default)]
     pub debounce_text_ms: Option<u64>,
     #[serde(default)]
     pub debounce_media_ms: Option<u64>,
     #[serde(default)]
     pub debounce_max_ms: Option<u64>,
+    #[serde(default)]
+    pub debounce_typing_extend_ms: Option<u64>,
+    #[serde(default)]
+    pub debounce_typing_max_ms: Option<u64>,
+    #[serde(default)]
+    pub join_rules: Vec<GroupJoinRuleConfig>,
 }
 
 impl PeerProfile {
@@ -2608,11 +2620,39 @@ impl AppConfig {
         self.guest_allowed_skills.clone()
     }
 
+    pub fn peer_debounce_typing_ms(&self, user_id: i64) -> (u64, u64) {
+        let profile = self.peer_profile(false, None, user_id);
+        let extend_ms = profile
+            .as_ref()
+            .and_then(|p| p.debounce_typing_extend_ms)
+            .unwrap_or(self.debounce_typing_extend_ms);
+        let max_ms = profile
+            .as_ref()
+            .and_then(|p| p.debounce_typing_max_ms)
+            .unwrap_or(self.debounce_typing_max_ms);
+        (extend_ms, max_ms)
+    }
+
     pub fn guest_image_gen_cooldown_secs(&self) -> u64 {
         if let Some(policy) = self.hot_dynamic_policy() {
             return policy.guest_image_gen_cooldown_secs;
         }
         self.guest_image_gen_cooldown_secs
+    }
+
+    pub fn guest_image_gen_cooldown_secs_for_chat(
+        &self,
+        is_group: bool,
+        group_id: Option<i64>,
+        user_id: i64,
+    ) -> u64 {
+        if let Some(secs) = self
+            .peer_profile(is_group, group_id, user_id)
+            .and_then(|p| p.guest_image_gen_cooldown_secs)
+        {
+            return secs;
+        }
+        self.guest_image_gen_cooldown_secs()
     }
 
     pub fn group_context_limit(&self, group_id: i64) -> Option<usize> {
@@ -2649,6 +2689,17 @@ impl AppConfig {
         self.group_context_max_chars
     }
 
+    pub fn group_context_max_chars_for_group(&self, group_id: i64) -> usize {
+        if let Some(max_chars) = self
+            .peer_profile(true, Some(group_id), 0)
+            .and_then(|p| p.group_context_max_chars)
+            .filter(|&v| v > 0)
+        {
+            return max_chars;
+        }
+        self.group_context_max_chars()
+    }
+
     pub fn group_forward_threshold(&self, group_id: i64) -> Option<usize> {
         if let Some(threshold) = self
             .peer_profile(true, Some(group_id), 0)
@@ -2683,13 +2734,78 @@ impl AppConfig {
             .collect()
     }
 
-    pub fn group_join_rules_need_group_name(&self) -> bool {
+    fn peer_join_rule_groups(&self) -> Vec<i64> {
+        let Ok(entries) = fs::read_dir(&self.peers_dir) else {
+            return Vec::new();
+        };
+        let mut gids = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(id_str) = file_name
+                .strip_prefix("group_")
+                .and_then(|s| s.strip_suffix(".toml"))
+            else {
+                continue;
+            };
+            let Ok(gid) = id_str.parse::<i64>() else {
+                continue;
+            };
+            if gid <= 0 {
+                continue;
+            }
+            if let Some(profile) = load_peer_profile_cached(&path)
+                && profile.join_rules.iter().any(|r| r.enabled)
+            {
+                gids.push(gid);
+            }
+        }
+        gids.sort_unstable();
+        gids
+    }
+
+    pub fn has_any_group_join_rules(&self) -> bool {
+        self.group_join_rules.iter().any(|r| r.enabled) || !self.peer_join_rule_groups().is_empty()
+    }
+
+    pub fn has_group_join_rules_for_group(&self, group_id: i64) -> bool {
+        if group_id <= 0 {
+            return false;
+        }
+        if self
+            .peer_profile(true, Some(group_id), 0)
+            .is_some_and(|p| p.join_rules.iter().any(|r| r.enabled))
+        {
+            return true;
+        }
+        self.group_join_rules
+            .iter()
+            .any(|r| r.enabled && (r.groups.is_empty() || r.groups.contains(&group_id)))
+    }
+
+    pub fn group_join_rules_need_group_name_for_group(&self, group_id: i64) -> bool {
+        if self
+            .peer_profile(true, Some(group_id), 0)
+            .is_some_and(|p| p.join_rules.iter().any(|r| r.uses_group_name()))
+        {
+            return true;
+        }
         self.group_join_rules.iter().any(|r| r.uses_group_name())
     }
 
     pub fn explicit_group_join_rule_groups(&self) -> Vec<i64> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
+        for gid in self.peer_join_rule_groups() {
+            if seen.insert(gid) {
+                out.push(gid);
+            }
+        }
         for rule in &self.group_join_rules {
             if !rule.enabled {
                 continue;
@@ -2708,15 +2824,30 @@ impl AppConfig {
         group_id: i64,
         group_name: Option<&str>,
         comment: &str,
-    ) -> Option<&GroupJoinRuleConfig> {
+    ) -> Option<GroupJoinRuleConfig> {
+        if let Some(profile) = self.peer_profile(true, Some(group_id), 0)
+            && let Some(rule) = profile
+                .join_rules
+                .iter()
+                .find(|r| r.matches_group(group_id, group_name) && r.matches_text(comment))
+        {
+            return Some(rule.clone());
+        }
         self.group_join_rules
             .iter()
             .find(|r| r.matches_group(group_id, group_name) && r.matches_text(comment))
+            .cloned()
     }
 
     pub fn is_ignored_user(&self, user_id: i64) -> bool {
         if self.has_full_access(user_id) {
             return false;
+        }
+        if let Some(flag) = self
+            .peer_profile(false, None, user_id)
+            .and_then(|p| p.ignored)
+        {
+            return flag;
         }
         if let Some(policy) = self.hot_dynamic_policy() {
             return policy.ignored_users.contains(&user_id);
@@ -3410,6 +3541,114 @@ enabled = true
         )
         .unwrap();
         assert!(cfg.proactive_reply_config(300001).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_profiles_support_join_rules_ignored_cooldown_and_context_overrides() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "madoka-peer-ext-test-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = test_app_config();
+        cfg.peers_dir = dir.clone();
+        cfg.owner_qq.insert(100001);
+        cfg.ignored_users.insert(100003);
+        cfg.group_context_max_chars = 3000;
+        cfg.guest_image_gen_cooldown_secs = 600;
+        cfg.debounce_typing_extend_ms = 5500;
+        cfg.debounce_typing_max_ms = 20000;
+
+        // Per-user ignored, cooldown, and typing debounce overrides
+        fs::write(
+            dir.join("private_100002.toml"),
+            r#"
+ignored = true
+guest_image_gen_cooldown_secs = 0
+debounce_typing_extend_ms = 3000
+debounce_typing_max_ms = 9000
+"#,
+        )
+        .unwrap();
+        // Owner remains immune even if a peer file sets ignored = true
+        fs::write(dir.join("private_100001.toml"), "ignored = true\n").unwrap();
+        // Explicit ignored = false can unignore a globally ignored user
+        fs::write(dir.join("private_100003.toml"), "ignored = false\n").unwrap();
+
+        assert!(!cfg.is_ignored_user(100001));
+        assert!(cfg.is_ignored_user(100002));
+        assert!(!cfg.is_ignored_user(100003));
+        assert_eq!(
+            cfg.guest_image_gen_cooldown_secs_for_chat(false, None, 100002),
+            0
+        );
+        assert_eq!(
+            cfg.guest_image_gen_cooldown_secs_for_chat(false, None, 100099),
+            600
+        );
+        assert_eq!(cfg.peer_debounce_typing_ms(100002), (3000, 9000));
+        assert_eq!(cfg.peer_debounce_typing_ms(100099), (5500, 20000));
+
+        // Per-group join_rules, context max chars, and cooldown overrides
+        assert!(!cfg.has_any_group_join_rules());
+        assert!(!cfg.has_group_join_rules_for_group(200010));
+
+        fs::write(
+            dir.join("group_200010.toml"),
+            r#"
+group_context_limit = 25
+group_context_max_chars = 5000
+guest_image_gen_cooldown_secs = 120
+
+[[join_rules]]
+name = "peer-exact-domain"
+contains_all = ["docs.example.org"]
+action = "approve"
+delay_secs = 0
+
+[[join_rules]]
+name = "peer-fallback-hold"
+action = "hold"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.group_context_limit(200010), Some(25));
+        assert_eq!(cfg.group_context_max_chars_for_group(200010), 5000);
+        assert_eq!(cfg.group_context_max_chars_for_group(200099), 3000);
+        assert_eq!(
+            cfg.guest_image_gen_cooldown_secs_for_chat(true, Some(200010), 0),
+            120
+        );
+        assert!(cfg.has_any_group_join_rules());
+        assert!(cfg.has_group_join_rules_for_group(200010));
+        assert!(!cfg.has_group_join_rules_for_group(200099));
+        assert_eq!(cfg.explicit_group_join_rule_groups(), vec![200010]);
+
+        let matched_ok = cfg
+            .match_group_join_rule(200010, None, "问题：官网\n答案：https://docs.example.org")
+            .unwrap();
+        assert_eq!(matched_ok.name, "peer-exact-domain");
+        assert_eq!(matched_ok.action, GroupJoinAction::Approve);
+
+        let matched_hold = cfg
+            .match_group_join_rule(200010, None, "问题：官网\n答案：随便填")
+            .unwrap();
+        assert_eq!(matched_hold.name, "peer-fallback-hold");
+        assert_eq!(matched_hold.action, GroupJoinAction::Hold);
+
+        // Peer join_rules never leak into another group
+        assert!(cfg
+            .match_group_join_rule(200099, None, "答案：https://docs.example.org")
+            .is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
