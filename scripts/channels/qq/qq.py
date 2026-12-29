@@ -56,6 +56,8 @@ VIDEO_FRAMES_BIN = os.environ.get(
 )
 MEDIA_FRAMES_PY = os.path.join(_PROJECT_ROOT, "scripts", "core", "extract_media_frames.py")
 DEFAULT_MAX_GROUP_FILE_BYTES = 20 * 1024 * 1024  # 20 MiB
+DEFAULT_MAX_AVATAR_BYTES = 10 * 1024 * 1024  # 10 MiB
+VALID_AVATAR_SIZES = (40, 100, 140, 640)
 MAX_GROUP_FOLDERS_SCAN = 40
 MAX_FORWARD_MEDIA_NODES = 80
 DEFAULT_MAX_VIDEO_BYTES = 50 * 1024 * 1024
@@ -1477,6 +1479,98 @@ def cmd_user(args: argparse.Namespace) -> None:
     res = api_post("/get_stranger_info", {"user_id": args.user_id})
     data = res.get("data") or {}
     print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _detect_image_magic(head: bytes) -> Tuple[Optional[str], Optional[str]]:
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png", "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return ".jpg", "image/jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif", "image/gif"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    if head.startswith(b"BM"):
+        return ".bmp", "image/bmp"
+    return None, None
+
+
+def build_avatar_url(kind: str, target_id: int, size: int = 640) -> str:
+    if target_id <= 0:
+        raise ValueError("QQ 号或群号必须为正整数")
+    if size not in VALID_AVATAR_SIZES:
+        raise ValueError(f"不支持的头像尺寸 {size}，可选：{', '.join(str(s) for s in VALID_AVATAR_SIZES)}")
+    if kind == "user":
+        return f"https://q1.qlogo.cn/g?b=qq&nk={target_id}&s={size}"
+    if kind == "group":
+        return f"https://p.qlogo.cn/gh/{target_id}/{target_id}/{size}"
+    raise ValueError(f"不支持的头像类型: {kind}")
+
+
+def cmd_avatar(args: argparse.Namespace) -> None:
+    if args.group is not None and args.user_id is not None:
+        raise ValueError("不能同时指定用户 QQ 与 --group")
+    if args.group is not None:
+        kind = "group"
+        target_id = int(args.group)
+        label = "群"
+    elif args.user_id is not None:
+        kind = "user"
+        target_id = int(args.user_id)
+        label = "用户"
+    else:
+        raise ValueError("请指定用户 QQ 号，或使用 --group <群号>")
+
+    size = int(args.size or 640)
+    url = build_avatar_url(kind, target_id, size=size)
+    out_dir = os.path.expanduser(args.out or "/tmp/qqcli-media/avatars")
+    os.makedirs(out_dir, mode=0o755, exist_ok=True)
+    tmp_path = os.path.join(out_dir, f".raw_{kind}_{target_id}_{os.getpid()}.tmp")
+    opener = urllib.request.build_opener()
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        written = _stream_download_with_limit(
+            opener,
+            req,
+            tmp_path,
+            timeout=20.0,
+            max_bytes=DEFAULT_MAX_AVATAR_BYTES,
+        )
+        if written <= 0:
+            raise OneBotApiError(f"下载{label}头像 ({target_id}) 返回空内容")
+        with open(tmp_path, "rb") as fr:
+            head = fr.read(16)
+        ext, mime = _detect_image_magic(head)
+        if not ext or not mime:
+            raise OneBotApiError(f"下载的{label}头像 ({target_id}) 不是有效图片")
+        final_path = os.path.join(out_dir, f"{kind}_{target_id}{ext}")
+        os.replace(tmp_path, final_path)
+        try:
+            os.chmod(final_path, 0o644)
+        except OSError:
+            pass
+    except Exception as e:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        if isinstance(e, (OneBotApiError, ValueError)):
+            raise
+        raise OneBotApiError(f"下载{label}头像 ({target_id}) 失败: {e}") from e
+
+    item = {
+        "kind": kind,
+        "id": target_id,
+        "size": size,
+        "path": final_path,
+        "bytes": written,
+        "mime": mime,
+    }
+    if args.json:
+        print(json.dumps(item, ensure_ascii=False, indent=2))
+        return
+    print(f"{final_path} ({label}头像 {target_id}，{_human_bytes(written)}，请调用 read_file 查看)")
 
 
 def fetch_essence_messages(group_id: int) -> List[Dict[str, Any]]:
@@ -3396,6 +3490,14 @@ def build_parser() -> argparse.ArgumentParser:
     pu.add_argument("user_id", type=int)
     pu.add_argument("--json", action="store_true")
     pu.set_defaults(func=cmd_user)
+
+    pav = sub.add_parser("avatar", help="Download a QQ user or group avatar on demand")
+    pav.add_argument("user_id", nargs="?", type=int, help="Target QQ user_id")
+    pav.add_argument("--group", type=int, help="Download group avatar for group_id instead of a user")
+    pav.add_argument("--size", type=int, choices=list(VALID_AVATAR_SIZES), default=640)
+    pav.add_argument("--out", help="Output directory (default /tmp/qqcli-media/avatars)")
+    pav.add_argument("--json", action="store_true")
+    pav.set_defaults(func=cmd_avatar)
 
     pe = sub.add_parser("essence", help="List or search group essence messages")
     pe.add_argument("group_id", type=int)

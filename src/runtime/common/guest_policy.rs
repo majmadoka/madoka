@@ -74,8 +74,8 @@ impl GuestPolicy {
                     media_str
                 ),
                 &[
-                    "history", "search", "sync", "msg", "members", "essence", "files", "file-get",
-                    "forward", "download", "react", "escalate",
+                    "history", "search", "sync", "msg", "members", "avatar", "essence", "files",
+                    "file-get", "forward", "download", "react", "escalate",
                 ],
             ) {
                 return true;
@@ -157,6 +157,17 @@ impl GuestPolicy {
                 &[
                     "top", "latest", "develop", "resource", "gossip", "general", "welfare",
                 ],
+            ) {
+                return true;
+            }
+            if matches_scoped_prefix(
+                cmd,
+                &format!(
+                    "{} --media-dir {}",
+                    self.tools.imgscope_bin.to_string_lossy(),
+                    media_str
+                ),
+                &["search"],
             ) {
                 return true;
             }
@@ -340,6 +351,7 @@ mod tests {
             dyscope_bin: PathBuf::from("/opt/madoka/scripts/core/dyscope"),
             xscope_bin: PathBuf::from("/opt/madoka/scripts/core/xscope"),
             linuxdoscope_bin: PathBuf::from("/opt/madoka/scripts/core/linuxdoscope"),
+            imgscope_bin: PathBuf::from("/opt/madoka/scripts/core/imgscope"),
             guest_skills_dir: None,
             net_recover_bin: PathBuf::from("/opt/madoka/scripts/runtime/agy-net-recover.py"),
         }
@@ -369,6 +381,11 @@ mod tests {
             media.display()
         );
         assert!(policy.is_allowed_command(&ok_qq_sync));
+        let ok_qq_avatar = format!(
+            "/opt/madoka/scripts/channels/qq/qqscope --scope group:10001 --media-dir {} avatar 200002",
+            media.display()
+        );
+        assert!(policy.is_allowed_command(&ok_qq_avatar));
 
         // Quoted multi-parameter URLs containing `&` must be allowed, while unquoted `&`,
         // unbalanced quotes, backslash escapes, and other metacharacters remain blocked.

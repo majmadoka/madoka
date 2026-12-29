@@ -34,6 +34,7 @@ XHSSCOPE_BIN = os.environ.get("MADOKA_XHSSCOPE_BIN", str(_SCRIPTS_ROOT / "core" 
 DYSCOPE_BIN = os.environ.get("MADOKA_DYSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "dyscope"))
 XSCOPE_BIN = os.environ.get("MADOKA_XSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "xscope"))
 LINUXDOSCOPE_BIN = os.environ.get("MADOKA_LINUXDOSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "linuxdoscope"))
+IMGSCOPE_BIN = os.environ.get("MADOKA_IMGSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "imgscope"))
 
 ALLOWED_SKILL_DOC_EXTS = {".md", ".txt"}
 
@@ -120,7 +121,7 @@ def _is_allowed_command(
             + re.escape(scope)
             + r" --media-dir "
             + re.escape(media_dir)
-            + r" (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate)"
+            + r" (history|search|sync|msg|members|avatar|essence|files|file-get|forward|download|react|escalate)"
             + _SAFE_ARGS_RE
         )
         if re.match(pat, cmd):
@@ -199,6 +200,17 @@ def _is_allowed_command(
         if re.match(linuxdo_pat, cmd):
             return True
 
+        img_pat = (
+            r"^"
+            + re.escape(IMGSCOPE_BIN)
+            + r" --media-dir "
+            + re.escape(media_dir)
+            + r" search"
+            + _SAFE_ARGS_RE
+        )
+        if re.match(img_pat, cmd):
+            return True
+
     for repo_id in repo_ids:
         rid = repo_id.strip()
         if not rid:
@@ -227,7 +239,7 @@ def _looks_mutating_command(cmd: str) -> bool:
 def _available_tools_hint(scope: str, media_dir: str, repo_ids: List[str]) -> str:
     parts = ["search_web"]
     if scope and media_dir:
-        parts.append("本轮的 qqscope 命令（只读查询与往期历史拉取含 history/sync/search/essence/files/file-get/forward/download，群聊支持 react，遇到合理且未提过的能力/权限诉求可用 escalate 查重并提报管理员审核）")
+        parts.append("本轮的 qqscope 命令（只读查询与往期历史拉取含 history/sync/search/members/avatar/essence/files/file-get/forward/download，群聊支持 react，遇到合理且未提过的能力/权限诉求可用 escalate 查重并提报管理员审核）")
         parts.append(f"{WEBSCOPE_BIN} fetch <公网URL>（只读网页/公众号抓取）")
         parts.append(f"{BILISCOPE_BIN} --media-dir {media_dir} <video|frames|audio|search|user|user-videos|hot|rank>（B站只读查询、雪碧图抽帧看画面与音频收听）")
         parts.append(f"{XHSSCOPE_BIN} --media-dir {media_dir} <info|download> <小红书链接>（小红书零登录直连读正文与无水印图）")

@@ -1,0 +1,700 @@
+#!/usr/bin/env python3
+"""Scoped reverse image search CLI wrapper for madoka Guest & Owner sessions.
+
+Supports parallel multi-engine reverse image lookup for anime characters,
+illustrations, screenshots, VTubers, and QQ memes/stickers:
+  - bing:     Bing Visual Search (zero-login kblob best-guess query)
+  - saucenao: SauceNAO (official JSON API if SAUCENAO_API_KEY or ~/.madoka/saucenao.key
+              is configured; automatic zero-login HTML fallback otherwise)
+  - tracemoe: Trace.moe (zero-login anime frame/screenshot search with AniList info)
+  - iqdb:     IQDB (zero-login multi-booru anime art search: Danbooru/Gelbooru/Konachan/etc.)
+
+Security boundary:
+  - Requires `--media-dir <DIR>` (must live under `/tmp/madoka-media/` in guest turns).
+  - Strictly validates `realpath(image_path)` is inside `realpath(media_dir)` so guests
+    can NEVER exfiltrate arbitrary host files.
+  - Enforces a per-turn search quota (max 3 calls per turn) tracked in `<media-dir>/dl`.
+  - Never prints API keys or host filesystem paths outside `<media-dir>`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import fcntl
+import hashlib
+import html
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import pwd
+except ImportError:
+    pwd = None  # type: ignore[assignment]
+
+
+def _detect_real_home() -> str:
+    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    if env_home:
+        return os.path.expanduser(env_home)
+    if pwd is not None and hasattr(os, "getuid"):
+        try:
+            return pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            pass
+    return os.path.expanduser("~")
+
+
+REAL_HOME = _detect_real_home()
+MEDIA_PARENT_REAL = os.path.realpath("/tmp/madoka-media")
+
+ALLOWED_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+ALL_ENGINES = ("bing", "saucenao", "tracemoe", "iqdb")
+DEFAULT_ENGINES = ("bing", "saucenao", "tracemoe", "iqdb")
+
+MAX_SEARCH_CALLS_PER_TURN = 3
+MAX_RAW_FILE_BYTES = 15 * 1024 * 1024
+TARGET_UPLOAD_BYTES = 1800 * 1024
+MAX_UPLOAD_DIM = 1400
+ENGINE_TIMEOUT_SECS = 15
+
+UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _is_owner_turn() -> bool:
+    return os.environ.get("MADOKA_OWNER_TURN", "").strip() == "1"
+
+
+def validate_media_dir(raw_dir: str) -> str:
+    if not raw_dir or not raw_dir.strip():
+        raise ValueError("--media-dir 不能为空")
+    real_dir = os.path.realpath(os.path.abspath(raw_dir))
+    if not os.path.isdir(real_dir):
+        raise ValueError(f"--media-dir 不存在或不是目录: {raw_dir}")
+    if not _is_owner_turn():
+        if real_dir == MEDIA_PARENT_REAL or not real_dir.startswith(MEDIA_PARENT_REAL + os.sep):
+            raise ValueError("--media-dir 必须位于 /tmp/madoka-media/ 子目录下")
+    return real_dir
+
+
+def validate_image_path(raw_path: str, media_dir_real: str) -> str:
+    if not raw_path or not raw_path.strip():
+        raise ValueError("图片路径不能为空")
+    candidate = raw_path.strip()
+    if not os.path.isabs(candidate):
+        candidate = os.path.join(media_dir_real, candidate)
+    real_img = os.path.realpath(os.path.abspath(candidate))
+    if not (real_img == media_dir_real or real_img.startswith(media_dir_real + os.sep)):
+        raise ValueError("安全拦截：仅允许检索当前 --media-dir 目录内的图片文件")
+    if not os.path.isfile(real_img):
+        raise ValueError(f"图片文件不存在: {os.path.basename(raw_path)}")
+    ext = os.path.splitext(real_img)[1].lower()
+    if ext not in ALLOWED_IMAGE_EXTS:
+        raise ValueError(f"不支持的图片格式: {ext or '(无后缀)'}")
+    size = os.path.getsize(real_img)
+    if size <= 0:
+        raise ValueError("图片文件为空")
+    if size > MAX_RAW_FILE_BYTES:
+        raise ValueError(f"图片体积超过上限 ({size // (1024 * 1024)}MB > 15MB)")
+    return real_img
+
+
+def _writable_state_dir(media_dir_real: str) -> Tuple[str, bool]:
+    """Return a writable directory for per-turn quota state and temp files.
+
+    In guest turns, `<media-dir>` itself is locked 0o555 while `<media-dir>/dl`
+    (and `work`/`out`) are pre-created writable subdirectories.
+    Returns `(dir_path, is_inside_media_dir)`.
+    """
+    dl_dir = os.path.join(media_dir_real, "dl")
+    if os.path.isdir(dl_dir) and os.access(dl_dir, os.W_OK | os.X_OK):
+        return (dl_dir, True)
+    if not os.path.exists(dl_dir):
+        try:
+            os.makedirs(dl_dir, mode=0o755, exist_ok=True)
+            if os.access(dl_dir, os.W_OK | os.X_OK):
+                return (dl_dir, True)
+        except OSError:
+            pass
+    for sub in ("work", "out"):
+        cand = os.path.join(media_dir_real, sub)
+        if os.path.isdir(cand) and os.access(cand, os.W_OK | os.X_OK):
+            return (cand, True)
+    if os.access(media_dir_real, os.W_OK | os.X_OK):
+        return (media_dir_real, True)
+    return (tempfile.gettempdir(), False)
+
+
+def check_and_increment_quota(media_dir_real: str) -> Tuple[int, int]:
+    if _is_owner_turn():
+        return (0, 999)
+    state_dir, inside = _writable_state_dir(media_dir_real)
+    if inside:
+        state_path = os.path.join(state_dir, ".imgscope_state.json")
+        lock_path = os.path.join(state_dir, ".imgscope_state.lock")
+    else:
+        tag = hashlib.sha256(media_dir_real.encode("utf-8")).hexdigest()[:16]
+        state_path = os.path.join(state_dir, f".imgscope_state_{tag}.json")
+        lock_path = os.path.join(state_dir, f".imgscope_state_{tag}.lock")
+    with open(lock_path, "a+", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            count = 0
+            if os.path.isfile(state_path):
+                try:
+                    with open(state_path, "r", encoding="utf-8") as sf:
+                        data = json.load(sf)
+                        count = int(data.get("search_calls", 0))
+                except Exception:
+                    count = 0
+            if count >= MAX_SEARCH_CALLS_PER_TURN:
+                raise RuntimeError(
+                    f"本轮识图次数已达上限（最多 {MAX_SEARCH_CALLS_PER_TURN} 次/轮），"
+                    "请基于已有结果或文字搜索继续分析"
+                )
+            count += 1
+            with open(state_path, "w", encoding="utf-8") as sf:
+                json.dump({"search_calls": count}, sf)
+            return (count, MAX_SEARCH_CALLS_PER_TURN)
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+def load_image_for_upload(img_path: str, media_dir_real: str) -> Tuple[bytes, str, str]:
+    """Read image bytes; downscale/convert to JPEG if oversized or non-standard format."""
+    ext = os.path.splitext(img_path)[1].lower()
+    raw_size = os.path.getsize(img_path)
+
+    # Convert webp/gif/bmp or oversized images to compact JPEG for maximum engine compatibility
+    needs_convert = (raw_size > TARGET_UPLOAD_BYTES) or (ext in (".webp", ".gif", ".bmp"))
+    if needs_convert:
+        # Try Pillow first
+        try:
+            from PIL import Image  # type: ignore
+            import io
+
+            with Image.open(img_path) as im:
+                if getattr(im, "is_animated", False):
+                    im.seek(0)
+                if im.mode not in ("RGB", "L"):
+                    im = im.convert("RGB")
+                elif im.mode == "L":
+                    im = im.convert("RGB")
+                im.thumbnail((MAX_UPLOAD_DIM, MAX_UPLOAD_DIM))
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=88, optimize=True)
+                data = buf.getvalue()
+                if data:
+                    return (data, "image.jpg", "image/jpeg")
+        except Exception:
+            pass
+
+        # Fallback to macOS `sips`
+        if sys.platform == "darwin":
+            tmp_dir, _ = _writable_state_dir(media_dir_real)
+            tmp_fd, tmp_jpg = tempfile.mkstemp(prefix=".imgscope_", suffix=".jpg", dir=tmp_dir)
+            os.close(tmp_fd)
+            try:
+                res = subprocess.run(
+                    ["/usr/bin/sips", "-s", "format", "jpeg", "-Z", str(MAX_UPLOAD_DIM), img_path, "--out", tmp_jpg],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=False,
+                )
+                if res.returncode == 0 and os.path.isfile(tmp_jpg) and os.path.getsize(tmp_jpg) > 0:
+                    with open(tmp_jpg, "rb") as f:
+                        return (f.read(), "image.jpg", "image/jpeg")
+            except Exception:
+                pass
+            finally:
+                try:
+                    os.unlink(tmp_jpg)
+                except OSError:
+                    pass
+
+    with open(img_path, "rb") as f:
+        data = f.read()
+    ctype = mimetypes.guess_type(img_path)[0] or "image/jpeg"
+    fname = "image" + (ext if ext in (".jpg", ".jpeg", ".png", ".webp", ".gif") else ".jpg")
+    return (data, fname, ctype)
+
+
+def build_multipart(
+    fields: Dict[str, str],
+    files: Dict[str, Tuple[str, bytes, str]],
+) -> Tuple[bytes, str]:
+    boundary = "----MadokaImgScope" + uuid.uuid4().hex[:16]
+    body = bytearray()
+    for k, v in fields.items():
+        body += (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+            f"{v}\r\n"
+        ).encode("utf-8")
+    for k, (fname, data, ctype) in files.items():
+        body += (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{k}"; filename="{fname}"\r\n'
+            f"Content-Type: {ctype}\r\n\r\n"
+        ).encode("utf-8")
+        body += data + b"\r\n"
+    body += f"--{boundary}--\r\n".encode("utf-8")
+    return bytes(body), f"multipart/form-data; boundary={boundary}"
+
+
+def _clean_html_text(raw: str) -> str:
+    txt = re.sub(r"<br\s*/?>", " | ", raw, flags=re.I)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = html.unescape(txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt
+
+
+def _load_saucenao_api_key() -> str:
+    env_key = os.environ.get("SAUCENAO_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    key_file = os.path.join(REAL_HOME, ".madoka", "saucenao.key")
+    if os.path.isfile(key_file):
+        try:
+            with open(key_file, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Engine 1: Bing Visual Search (zero-login kblob)
+# ---------------------------------------------------------------------------
+def search_bing(img_bytes: bytes, fname: str, ctype: str, limit: int) -> Dict[str, Any]:
+    b64 = base64.b64encode(img_bytes).decode("ascii")
+    body, ct = build_multipart({"imageBase64": b64}, {})
+    req = urllib.request.Request(
+        "https://www.bing.com/images/kblob",
+        data=body,
+        headers={
+            "Content-Type": ct,
+            "User-Agent": UA,
+            "Referer": "https://www.bing.com/visualsearch",
+            "Accept": "application/json, text/plain, */*",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=ENGINE_TIMEOUT_SECS) as resp:
+        raw = resp.read().decode("utf-8", "ignore")
+    data = json.loads(raw)
+    redirect_url = data.get("redirectUrl", "")
+    parsed = urllib.parse.urlparse(redirect_url)
+    qs = urllib.parse.parse_qs(parsed.query)
+    best_query = (qs.get("q") or [""])[0].strip()
+    bcid = (qs.get("bcid") or [data.get("blobId", "")])[0].strip()
+
+    items: List[Dict[str, Any]] = []
+    if best_query:
+        items.append({
+            "type": "best_guess",
+            "title": best_query,
+            "url": f"https://www.bing.com{redirect_url}" if redirect_url.startswith("/") else redirect_url,
+        })
+
+    return {
+        "engine": "bing",
+        "ok": True,
+        "best_guess": best_query,
+        "bcid": bcid,
+        "items": items[:limit],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Engine 2: SauceNAO (API key JSON -> zero-login HTML fallback)
+# ---------------------------------------------------------------------------
+def _parse_saucenao_html(html_text: str, limit: int) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    blocks = re.split(r'<div class="result"[^>]*>', html_text)[1:]
+    for blk in blocks:
+        sim_m = re.search(r'class="resultsimilarityinfo">([^<]+)<', blk)
+        if not sim_m:
+            continue
+        sim_str = sim_m.group(1).strip()
+        try:
+            sim_val = float(sim_str.rstrip("%"))
+        except ValueError:
+            sim_val = 0.0
+        title_m = re.search(r'class="resulttitle">(.*?)</div>', blk, re.S)
+        title = _clean_html_text(title_m.group(1)) if title_m else ""
+        content_m = re.search(r'class="resultcontentcolumn">(.*?)</div>', blk, re.S)
+        details = _clean_html_text(content_m.group(1)) if content_m else ""
+        urls = re.findall(r'href="(https?://[^"]+)"', blk)
+        # Filter out saucenao internal/static links
+        ext_urls = []
+        for u in urls:
+            if "saucenao.com" in u or u in ext_urls:
+                continue
+            ext_urls.append(u)
+        items.append({
+            "similarity": sim_val,
+            "title": title,
+            "details": details[:240],
+            "urls": ext_urls[:3],
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
+def search_saucenao(img_bytes: bytes, fname: str, ctype: str, limit: int) -> Dict[str, Any]:
+    api_key = _load_saucenao_api_key()
+    if api_key:
+        fields = {
+            "output_type": "2",
+            "api_key": api_key,
+            "numres": str(max(limit, 5)),
+            "db": "999",
+        }
+        body, ct = build_multipart(fields, {"file": (fname, img_bytes, ctype)})
+        req = urllib.request.Request(
+            "https://saucenao.com/search.php",
+            data=body,
+            headers={"Content-Type": ct, "User-Agent": UA},
+        )
+        with urllib.request.urlopen(req, timeout=ENGINE_TIMEOUT_SECS) as resp:
+            d = json.loads(resp.read().decode("utf-8", "ignore"))
+        header = d.get("header") or {}
+        if int(header.get("status", 0)) < 0:
+            raise RuntimeError(header.get("message") or "SauceNAO API error")
+        items: List[Dict[str, Any]] = []
+        for r in (d.get("results") or [])[:limit]:
+            h = r.get("header") or {}
+            dt = r.get("data") or {}
+            try:
+                sim_val = float(h.get("similarity", 0))
+            except (TypeError, ValueError):
+                sim_val = 0.0
+            title = (
+                dt.get("title")
+                or dt.get("jp_name")
+                or dt.get("eng_name")
+                or dt.get("source")
+                or h.get("index_name", "")
+            )
+            meta_parts = []
+            for key, label in (
+                ("characters", "角色"),
+                ("material", "作品"),
+                ("member_name", "画师"),
+                ("creator", "作者"),
+                ("part", "集/话"),
+            ):
+                val = dt.get(key)
+                if val:
+                    if isinstance(val, list):
+                        val = ", ".join(str(x) for x in val)
+                    meta_parts.append(f"{label}: {val}")
+            items.append({
+                "similarity": sim_val,
+                "title": str(title).strip(),
+                "details": " | ".join(meta_parts),
+                "urls": (dt.get("ext_urls") or [])[:3],
+            })
+        return {
+            "engine": "saucenao",
+            "mode": "api",
+            "ok": True,
+            "items": items,
+        }
+
+    # Zero-login HTML fallback
+    body, ct = build_multipart({"hide": "0"}, {"file": (fname, img_bytes, ctype)})
+    req = urllib.request.Request(
+        "https://saucenao.com/search.php",
+        data=body,
+        headers={
+            "Content-Type": ct,
+            "User-Agent": UA,
+            "Referer": "https://saucenao.com/",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=ENGINE_TIMEOUT_SECS) as resp:
+        html_text = resp.read().decode("utf-8", "ignore")
+    items = _parse_saucenao_html(html_text, limit)
+    return {
+        "engine": "saucenao",
+        "mode": "web",
+        "ok": True,
+        "items": items,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Engine 3: Trace.moe (zero-login anime screenshot search)
+# ---------------------------------------------------------------------------
+def search_tracemoe(img_bytes: bytes, fname: str, ctype: str, limit: int) -> Dict[str, Any]:
+    req = urllib.request.Request(
+        "https://api.trace.moe/search?anilistInfo",
+        data=img_bytes,
+        headers={
+            "Content-Type": ctype,
+            "User-Agent": UA,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=ENGINE_TIMEOUT_SECS) as resp:
+        d = json.loads(resp.read().decode("utf-8", "ignore"))
+    if d.get("error"):
+        raise RuntimeError(str(d["error"]))
+    items: List[Dict[str, Any]] = []
+    for r in (d.get("result") or [])[:limit]:
+        sim_pct = round(float(r.get("similarity", 0)) * 100, 1)
+        ani = r.get("anilist") or {}
+        titles = ani.get("title") or {} if isinstance(ani, dict) else {}
+        title = (
+            titles.get("native")
+            or titles.get("romaji")
+            or titles.get("english")
+            or r.get("filename")
+            or ""
+        )
+        alt = titles.get("english") or titles.get("romaji") or ""
+        ep = r.get("episode")
+        ts_from = r.get("from")
+        ts_str = ""
+        if isinstance(ts_from, (int, float)):
+            mins, secs = divmod(int(ts_from), 60)
+            ts_str = f"{mins:02d}:{secs:02d}"
+        details_parts = []
+        if alt and alt != title:
+            details_parts.append(alt)
+        if ep is not None:
+            details_parts.append(f"EP {ep}")
+        if ts_str:
+            details_parts.append(ts_str)
+        ani_id = ani.get("id") if isinstance(ani, dict) else None
+        urls = [f"https://anilist.co/anime/{ani_id}"] if ani_id else []
+        items.append({
+            "similarity": sim_pct,
+            "title": str(title).strip(),
+            "details": " | ".join(details_parts),
+            "urls": urls,
+        })
+    return {
+        "engine": "tracemoe",
+        "ok": True,
+        "items": items,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Engine 4: IQDB (zero-login multi-booru anime art search)
+# ---------------------------------------------------------------------------
+def search_iqdb(img_bytes: bytes, fname: str, ctype: str, limit: int) -> Dict[str, Any]:
+    body, ct = build_multipart({}, {"file": (fname, img_bytes, ctype)})
+    req = urllib.request.Request(
+        "https://iqdb.org/",
+        data=body,
+        headers={
+            "Content-Type": ct,
+            "User-Agent": UA,
+            "Referer": "https://iqdb.org/",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=ENGINE_TIMEOUT_SECS) as resp:
+        html_text = resp.read().decode("utf-8", "ignore")
+
+    items: List[Dict[str, Any]] = []
+    tables = re.findall(r"<table>(.*?)</table>", html_text, re.S)
+    for tbl in tables:
+        header_m = re.search(r"<th[^>]*>(.*?)</th>", tbl, re.S)
+        header_txt = _clean_html_text(header_m.group(1)) if header_m else ""
+        if header_txt not in ("Best match", "Additional match", "Possible match"):
+            continue
+        sim_m = re.search(r"(\d+(?:\.\d+)?)%\s*similarity", tbl, re.I)
+        sim_val = float(sim_m.group(1)) if sim_m else 0.0
+        links = re.findall(r'href="((?:https?:)?//[^"]+)"', tbl)
+        norm_urls: List[str] = []
+        for u in links:
+            if u.startswith("//"):
+                u = "https:" + u
+            if "iqdb.org" in u or u in norm_urls:
+                continue
+            norm_urls.append(u)
+        alt_m = re.search(r'alt="([^"]+)"', tbl)
+        tags_hint = html.unescape(alt_m.group(1)).strip() if alt_m else ""
+        items.append({
+            "similarity": sim_val,
+            "title": header_txt,
+            "details": tags_hint[:200],
+            "urls": norm_urls[:2],
+        })
+        if len(items) >= limit:
+            break
+
+    return {
+        "engine": "iqdb",
+        "ok": True,
+        "items": items,
+    }
+
+
+ENGINE_FUNCS = {
+    "bing": search_bing,
+    "saucenao": search_saucenao,
+    "tracemoe": search_tracemoe,
+    "iqdb": search_iqdb,
+}
+
+
+def parse_engines(raw: str) -> List[str]:
+    raw = (raw or "all").strip().lower()
+    if raw == "all":
+        return list(DEFAULT_ENGINES)
+    chosen: List[str] = []
+    for tok in re.split(r"[,\s]+", raw):
+        if not tok:
+            continue
+        if tok not in ENGINE_FUNCS:
+            raise ValueError(f"未知引擎: {tok}（支持: {', '.join(ALL_ENGINES)} 或 all）")
+        if tok not in chosen:
+            chosen.append(tok)
+    if not chosen:
+        return list(DEFAULT_ENGINES)
+    return chosen
+
+
+def format_results(
+    img_name: str,
+    quota_info: Tuple[int, int],
+    results: List[Dict[str, Any]],
+) -> str:
+    lines: List[str] = []
+    used, max_q = quota_info
+    q_tag = f"（本轮第 {used}/{max_q} 次）" if max_q < 999 else ""
+    lines.append(f"[imgscope 以图搜图结果] 文件: {img_name}{q_tag}")
+
+    for res in results:
+        eng = res.get("engine", "unknown")
+        if not res.get("ok"):
+            lines.append(f"\n## {eng}: 失败 ({res.get('error', 'unknown error')})")
+            continue
+
+        mode = res.get("mode")
+        mode_tag = f" ({mode})" if mode else ""
+        if eng == "bing":
+            best = res.get("best_guess", "")
+            if best:
+                lines.append(f"\n## bing 视觉猜测: {best}")
+            else:
+                lines.append("\n## bing 视觉猜测: 无明确词条")
+            continue
+
+        items = res.get("items") or []
+        if not items:
+            lines.append(f"\n## {eng}{mode_tag}: 无匹配结果")
+            continue
+
+        lines.append(f"\n## {eng}{mode_tag} (Top {len(items)}):")
+        for idx, it in enumerate(items, 1):
+            sim = it.get("similarity")
+            sim_s = f"[{sim:.1f}%] " if isinstance(sim, (int, float)) else ""
+            title = it.get("title") or "(无标题)"
+            details = it.get("details") or ""
+            urls = it.get("urls") or []
+            row = f"  {idx}. {sim_s}{title}"
+            if details:
+                row += f" — {details}"
+            lines.append(row)
+            if urls:
+                lines.append(f"     {' | '.join(urls)}")
+
+    lines.append(
+        "\n提示：若各引擎相似度不高（<70%）或仅给出模糊词条，请结合视觉特征再用 search_web 交叉核对角色发色/服饰/出处，切勿凭记忆硬猜。"
+    )
+    return "\n".join(lines)
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    media_dir_real = validate_media_dir(args.media_dir)
+    img_path = validate_image_path(args.image, media_dir_real)
+    engines = parse_engines(args.engines)
+    limit = max(1, min(int(args.limit), 8))
+
+    quota_info = check_and_increment_quota(media_dir_real)
+    img_bytes, fname, ctype = load_image_for_upload(img_path, media_dir_real)
+
+    ordered_results: Dict[str, Dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(engines)) as pool:
+        fut_map = {
+            pool.submit(ENGINE_FUNCS[eng], img_bytes, fname, ctype, limit): eng
+            for eng in engines
+        }
+        for fut in concurrent.futures.as_completed(fut_map):
+            eng = fut_map[fut]
+            try:
+                ordered_results[eng] = fut.result()
+            except urllib.error.HTTPError as e:
+                ordered_results[eng] = {
+                    "engine": eng,
+                    "ok": False,
+                    "error": f"HTTP {e.code}",
+                }
+            except Exception as e:
+                # Sanitize any accidental key leak
+                msg = str(e)
+                ordered_results[eng] = {
+                    "engine": eng,
+                    "ok": False,
+                    "error": msg[:120],
+                }
+
+    results_list = [ordered_results[e] for e in engines if e in ordered_results]
+    print(format_results(os.path.basename(img_path), quota_info, results_list))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="imgscope",
+        description="Scoped multi-engine reverse image search wrapper for madoka.",
+    )
+    p.add_argument("--media-dir", required=True, help="当前轮次允许访问的图片目录")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    sp = sub.add_parser("search", help="对当前 --media-dir 内的本地图片执行多引擎以图搜图")
+    sp.add_argument("image", help="图片路径（必须位于 --media-dir 内，支持相对文件名或绝对路径）")
+    sp.add_argument(
+        "--engines",
+        default="all",
+        help="逗号分隔引擎列表: all / bing,saucenao,tracemoe,iqdb（默认 all）",
+    )
+    sp.add_argument("--limit", type=int, default=4, help="每个引擎最多返回条数（1-8，默认 4）")
+    sp.set_defaults(func=cmd_search)
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except Exception as e:
+        print(f"imgscope error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

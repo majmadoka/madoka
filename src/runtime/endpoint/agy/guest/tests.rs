@@ -12,6 +12,7 @@ fn test_tools() -> RuntimeToolPaths {
         dyscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/dyscope"),
         xscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/xscope"),
         linuxdoscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/linuxdoscope"),
+        imgscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/imgscope"),
         guest_skills_dir: None,
         net_recover_bin: std::path::PathBuf::from("/opt/madoka/scripts/runtime/agy-net-recover.py"),
     }
@@ -97,7 +98,7 @@ fn guest_scoped_settings_lock_command_regex_to_scope_and_dir() {
         .filter_map(|x| x.as_str())
         .collect();
     let expected_rule = format!(
-        "command(regex:^/opt/madoka/scripts/channels/qq/qqscope --scope group:100001 --media-dir /tmp/madoka-media/turn-99 (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate){SAFE_GUEST_CMD_ARGS_RE})"
+        "command(regex:^/opt/madoka/scripts/channels/qq/qqscope --scope group:100001 --media-dir /tmp/madoka-media/turn-99 (history|search|sync|msg|members|avatar|essence|files|file-get|forward|download|react|escalate){SAFE_GUEST_CMD_ARGS_RE})"
     );
     assert!(
         allow.contains(&expected_rule.as_str()),

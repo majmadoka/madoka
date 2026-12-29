@@ -1253,6 +1253,66 @@ class TestQQCli(unittest.TestCase):
         self.assertEqual(got[0]["duration_secs"], 8.2)
         self.assertTrue(os.path.isfile(got[0]["path"]))
 
+    def test_cmd_avatar_user_group_and_invalid_magic(self):
+        import io
+        import json
+
+        self.assertEqual(
+            qq.build_avatar_url("user", 100001, 640),
+            "https://q1.qlogo.cn/g?b=qq&nk=100001&s=640",
+        )
+        self.assertEqual(
+            qq.build_avatar_url("group", 200002, 140),
+            "https://p.qlogo.cn/gh/200002/200002/140",
+        )
+        with self.assertRaises(ValueError):
+            qq.build_avatar_url("user", 0, 640)
+
+        parser = qq.build_parser()
+        out_dir = os.path.join(self.tmpdir.name, "avatars")
+
+        def fake_png_stream(opener, req, dest, timeout=20.0, max_bytes=0):
+            payload = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+            with open(dest, "wb") as fw:
+                fw.write(payload)
+            return len(payload)
+
+        args_u = parser.parse_args(["avatar", "100001", "--out", out_dir, "--json"])
+        buf = io.StringIO()
+        with patch.object(qq, "_stream_download_with_limit", side_effect=fake_png_stream), \
+             patch("sys.stdout", buf):
+            qq.cmd_avatar(args_u)
+        got_u = json.loads(buf.getvalue())
+        self.assertEqual(got_u["kind"], "user")
+        self.assertEqual(got_u["id"], 100001)
+        self.assertEqual(got_u["mime"], "image/png")
+        self.assertTrue(got_u["path"].endswith("user_100001.png"))
+        self.assertTrue(os.path.isfile(got_u["path"]))
+
+        args_g = parser.parse_args(["avatar", "--group", "200002", "--size", "140", "--out", out_dir, "--json"])
+        buf_g = io.StringIO()
+        with patch.object(qq, "_stream_download_with_limit", side_effect=fake_png_stream), \
+             patch("sys.stdout", buf_g):
+            qq.cmd_avatar(args_g)
+        got_g = json.loads(buf_g.getvalue())
+        self.assertEqual(got_g["kind"], "group")
+        self.assertEqual(got_g["id"], 200002)
+        self.assertTrue(got_g["path"].endswith("group_200002.png"))
+
+        def fake_bad_stream(opener, req, dest, timeout=20.0, max_bytes=0):
+            with open(dest, "wb") as fw:
+                fw.write(b"<html>not an image</html>")
+            return 25
+
+        args_bad = parser.parse_args(["avatar", "100001", "--out", out_dir])
+        with patch.object(qq, "_stream_download_with_limit", side_effect=fake_bad_stream):
+            with self.assertRaises(qq.OneBotApiError):
+                qq.cmd_avatar(args_bad)
+
+        args_both = parser.parse_args(["avatar", "100001", "--group", "200002"])
+        with self.assertRaises(ValueError):
+            qq.cmd_avatar(args_both)
+
 
 if __name__ == "__main__":
     unittest.main()

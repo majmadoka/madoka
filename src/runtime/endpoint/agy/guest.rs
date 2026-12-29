@@ -145,7 +145,7 @@ pub fn build_guest_scoped_settings(
         let dir_re = escape_regex_literal(&dir_str);
         let scope_arg = s.as_arg();
         let cmd_rule = format!(
-            "command(regex:^{bin_re} --scope {scope_arg} --media-dir {dir_re} (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate){SAFE_GUEST_CMD_ARGS_RE})"
+            "command(regex:^{bin_re} --scope {scope_arg} --media-dir {dir_re} (history|search|sync|msg|members|avatar|essence|files|file-get|forward|download|react|escalate){SAFE_GUEST_CMD_ARGS_RE})"
         );
         allow.push(serde_json::Value::String(cmd_rule));
 
@@ -196,6 +196,13 @@ pub fn build_guest_scoped_settings(
             "command(regex:^{linuxdo_bin_re} feed (top|latest|develop|resource|gossip|general|welfare){SAFE_GUEST_CMD_ARGS_RE})"
         );
         allow.push(serde_json::Value::String(linuxdo_rule));
+
+        let imgscope_str = tools.imgscope_bin.to_string_lossy();
+        let img_bin_re = escape_regex_literal(&imgscope_str);
+        let img_rule = format!(
+            "command(regex:^{img_bin_re} --media-dir {dir_re} search{SAFE_GUEST_CMD_ARGS_RE})"
+        );
+        allow.push(serde_json::Value::String(img_rule));
 
         let work_dir = media_dir.join("work");
         let work_str = work_dir.to_string_lossy();

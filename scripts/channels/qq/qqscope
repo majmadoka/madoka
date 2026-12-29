@@ -81,6 +81,7 @@ MAX_GROUP_FILES_PER_TURN = 5
 MAX_AUDIO_FILES_PER_TURN = 2
 MAX_FORWARD_DEPTH = 3
 MAX_REACTIONS_PER_TURN = 3
+MAX_AVATARS_PER_TURN = 4
 MAX_ESCALATIONS_PER_TURN = 1
 MAX_HISTORY_LIMIT = 200
 MAX_HISTORY_PAGES = 50
@@ -552,6 +553,142 @@ def handle_members(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
     if proc.stderr:
         sys.stderr.write(proc.stderr)
     return proc.returncode
+
+
+def _load_avatar_turn_count(media_dir: str) -> int:
+    state_path = os.path.join(media_dir, ".avatar_turn_state.json")
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return max(0, _to_int(data.get("count")))
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return 0
+
+
+def _save_avatar_turn_count(media_dir: str, count: int) -> None:
+    state_path = os.path.join(media_dir, ".avatar_turn_state.json")
+    try:
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump({"count": count}, f)
+        os.chmod(state_path, 0o600)
+    except OSError:
+        pass
+
+
+def _is_group_member(group_id: int, user_id: int) -> bool:
+    if FALLBACK_SELF_ID > 0 and user_id == FALLBACK_SELF_ID:
+        return True
+    proc = _run_qqcli(["members", str(group_id), "--json"])
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return False
+    try:
+        members = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(members, list):
+        return False
+    return any(isinstance(m, dict) and _to_int(m.get("user_id")) == user_id for m in members)
+
+
+def handle_avatar(
+    scope_type: str, scope_id: int, scope_str: str, media_dir: str, argv: Sequence[str]
+) -> int:
+    p = argparse.ArgumentParser(prog="qqscope avatar", add_help=True)
+    p.add_argument("user_id", nargs="?", type=int)
+    p.add_argument("--group", action="store_true")
+    p.add_argument("--size", type=int, choices=[40, 100, 140, 640], default=640)
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    used = _load_avatar_turn_count(media_dir)
+    if used >= MAX_AVATARS_PER_TURN:
+        sys.stderr.write(f"本轮查看头像次数已达上限（最多 {MAX_AVATARS_PER_TURN} 次）\n")
+        return 1
+
+    cli_args: List[str] = ["avatar", "--size", str(args.size), "--json"]
+    if scope_type == "private":
+        if args.group:
+            sys.stderr.write("权限拒绝：私聊会话不支持查看群头像\n")
+            return 2
+        target_uid = scope_id if args.user_id is None else int(args.user_id)
+        if target_uid <= 0:
+            sys.stderr.write("参数错误：无效的 QQ 号\n")
+            return 2
+        if target_uid != scope_id and not (FALLBACK_SELF_ID > 0 and target_uid == FALLBACK_SELF_ID):
+            sys.stderr.write(f"权限拒绝：私聊会话 ({scope_str}) 仅允许查看当前对方头像\n")
+            return 1
+        cli_args.append(str(target_uid))
+    elif scope_type == "group":
+        if args.group:
+            if args.user_id is not None:
+                sys.stderr.write("参数错误：--group 不能同时指定用户 QQ\n")
+                return 2
+            cli_args.extend(["--group", str(scope_id)])
+        else:
+            if args.user_id is None or args.user_id <= 0:
+                sys.stderr.write("用法: qqscope ... avatar <本群成员QQ> 或 avatar --group\n")
+                return 2
+            if not _is_group_member(scope_id, int(args.user_id)):
+                sys.stderr.write(f"权限拒绝：QQ {args.user_id} 不属于当前群 ({scope_str})\n")
+                return 1
+            cli_args.append(str(int(args.user_id)))
+    else:
+        sys.stderr.write(f"不支持的会话作用域: {scope_str}\n")
+        return 2
+
+    dl_root = os.path.join(media_dir, "dl")
+    out_dir = os.path.join(dl_root, "avatars")
+    os.makedirs(out_dir, mode=0o755, exist_ok=True)
+    os.chmod(dl_root, 0o755)
+    os.chmod(out_dir, 0o755)
+    cli_args.extend(["--out", out_dir])
+
+    proc = _run_qqcli(cli_args, timeout=30)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip() or "下载头像失败"
+        sys.stderr.write(f"{err}\n")
+        return proc.returncode or 1
+
+    try:
+        item = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    except json.JSONDecodeError:
+        sys.stderr.write("解析头像下载结果失败\n")
+        return 1
+
+    raw_path = str(item.get("path") or "")
+    out_dir_real = os.path.realpath(out_dir)
+    if not raw_path or not os.path.isfile(raw_path):
+        sys.stderr.write("未获取到有效的头像图片文件\n")
+        return 1
+    real_path = os.path.realpath(raw_path)
+    if not real_path.startswith(out_dir_real + os.sep):
+        sys.stderr.write("安全拦截：头像输出路径越界\n")
+        return 1
+    fsize = os.path.getsize(real_path)
+    if fsize <= 0 or fsize > MAX_IMAGE_BYTES or not real_path.lower().endswith(IMAGE_EXTS):
+        try:
+            os.unlink(real_path)
+        except OSError:
+            pass
+        sys.stderr.write("安全拦截：头像文件格式或大小异常\n")
+        return 1
+    os.chmod(real_path, 0o444)
+    _save_avatar_turn_count(media_dir, used + 1)
+
+    result = {
+        "kind": str(item.get("kind") or ("group" if args.group else "user")),
+        "id": _to_int(item.get("id")),
+        "size": _to_int(item.get("size")) or args.size,
+        "path": real_path,
+        "bytes": fsize,
+        "mime": str(item.get("mime") or ""),
+    }
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    label = "群" if result["kind"] == "group" else "用户"
+    print(f"{real_path} ({label}头像 {result['id']}，{fsize} bytes，本轮结束后自动删除，请调用 read_file 查看)")
+    return 0
 
 
 def handle_essence(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
@@ -2051,6 +2188,50 @@ def run_self_test() -> int:
     )
     assert proc_sync_cross.returncode != 0
 
+    # 9. Avatar scope isolation and turn cap checks
+    av_dir = os.path.join(MEDIA_PARENT_REAL, f"turn-selftest-avatar-{os.getpid()}")
+    os.makedirs(av_dir, exist_ok=True)
+    try:
+        proc_av_priv_grp = subprocess.run(
+            [sys.executable, __file__, "--scope", "private:200002", "--media-dir", av_dir, "avatar", "--group"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_av_priv_grp.returncode != 0
+        assert "群头像" in proc_av_priv_grp.stderr
+
+        proc_av_priv_other = subprocess.run(
+            [sys.executable, __file__, "--scope", "private:200002", "--media-dir", av_dir, "avatar", "300003"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_av_priv_other.returncode != 0
+        assert "权限拒绝" in proc_av_priv_other.stderr
+
+        proc_av_grp_missing = subprocess.run(
+            [sys.executable, __file__, "--scope", "group:100001", "--media-dir", av_dir, "avatar"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_av_grp_missing.returncode != 0
+
+        _save_avatar_turn_count(av_dir, MAX_AVATARS_PER_TURN)
+        proc_av_cap = subprocess.run(
+            [sys.executable, __file__, "--scope", "private:200002", "--media-dir", av_dir, "avatar"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_av_cap.returncode != 0
+        assert "上限" in proc_av_cap.stderr
+    finally:
+        import shutil as _shutil
+
+        _shutil.rmtree(av_dir, ignore_errors=True)
+
     print("QQSCOPE_SELF_TEST_PASS")
     return 0
 
@@ -2060,7 +2241,7 @@ def main(argv: Sequence[str]) -> int:
         return run_self_test()
 
     if len(argv) < 6 or argv[1] != "--scope" or argv[3] != "--media-dir":
-        sys.stderr.write("用法: qqscope --scope <group:GID|private:UID> --media-dir <DIR> <history|search|sync|members|essence|files|file-get|msg|forward|download|react|escalate> [args...]\n")
+        sys.stderr.write("用法: qqscope --scope <group:GID|private:UID> --media-dir <DIR> <history|search|sync|members|avatar|essence|files|file-get|msg|forward|download|react|escalate> [args...]\n")
         return 2
 
     scope_str = argv[2]
@@ -2082,6 +2263,8 @@ def main(argv: Sequence[str]) -> int:
         return handle_sync(scope_type, scope_id, scope_str, media_dir, rest)
     if subcmd == "members":
         return handle_members(scope_type, scope_id, rest)
+    if subcmd == "avatar":
+        return handle_avatar(scope_type, scope_id, scope_str, media_dir, rest)
     if subcmd == "essence":
         return handle_essence(scope_type, scope_id, rest)
     if subcmd == "files":
