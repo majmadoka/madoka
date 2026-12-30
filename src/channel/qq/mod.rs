@@ -3287,6 +3287,13 @@ fn should_fold_group_reply(messages: &[&Message], threshold: Option<usize>) -> b
     visible_text_chars(messages) >= limit
 }
 
+fn format_group_forward_threshold_hint(threshold: Option<usize>) -> Option<String> {
+    let n = threshold.filter(|&v| v > 0)?;
+    Some(format!(
+        "[群聊长度提示：本群回复总字数达到 {n} 字会自动折叠为合并转发；非必须长篇展开的场景尽量控制在 {n} 字以内直出]\n"
+    ))
+}
+
 fn build_group_forward_payload(
     group_id: i64,
     self_id: i64,
@@ -7396,6 +7403,11 @@ async fn run_ask_core(
     }
     if event.is_group() {
         if let Some(gid) = event.group_id {
+            if let Some(hint) =
+                format_group_forward_threshold_hint(ctx.cfg.group_forward_threshold(gid))
+            {
+                model_prompt.push_str(&hint);
+            }
             if ctx.cfg.allows_banter_in_group(gid) {
                 let banter_path = ctx.cfg.banter_prompt_path();
                 model_prompt.push_str(&crate::core::persona::format_group_banter_block(
@@ -7693,6 +7705,9 @@ async fn run_proactive_banter_turn(
         model_prompt.push_str(&format!(
             "[当前群专属系统提示词：\n{peer_prompt}\n]\n"
         ));
+    }
+    if let Some(hint) = format_group_forward_threshold_hint(ctx.cfg.group_forward_threshold(gid)) {
+        model_prompt.push_str(&hint);
     }
     let banter_path = ctx.cfg.banter_prompt_path();
     model_prompt.push_str(&crate::core::persona::format_group_banter_block(
@@ -9951,5 +9966,15 @@ mod tests {
         assert_eq!(segs0[0]["type"], "at");
         assert_eq!(segs0[1]["type"], "text");
         assert_eq!(segs0[1]["data"]["text"], "你好世界，测试第一条气泡内容");
+    }
+
+    #[test]
+    fn group_forward_threshold_hint_formats_only_positive_thresholds() {
+        assert_eq!(format_group_forward_threshold_hint(None), None);
+        assert_eq!(format_group_forward_threshold_hint(Some(0)), None);
+        let hint = format_group_forward_threshold_hint(Some(400)).unwrap();
+        assert!(hint.contains("400"));
+        assert!(hint.contains("合并转发"));
+        assert!(hint.ends_with('\n'));
     }
 }
