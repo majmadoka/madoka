@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Read-only, zero-credential Chinese internet meme lookup & incremental digest CLI.
+
+Queries public anonymous endpoints only:
+- cnmeme.wiki public read-only API (`/api/v1/public/memes`)
+- Bilibili public search hotwords (`s.search.bilibili.com/main/hotword`)
+
+Never reads credentials, never writes host files, and enforces strict output truncation.
+Safe for both Owner sessions and isolated Guest sessions.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import gzip
+import html
+import json
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Sequence
+
+CNMEME_BASE = "https://cnmeme.wiki"
+BILI_HOTWORD_URL = "https://s.search.bilibili.com/main/hotword"
+USER_AGENT = "MadokaMemeScope/1.0 (+https://github.com/majmadoka/madoka)"
+
+REQUEST_TIMEOUT_SECS = 12
+MAX_LIMIT = 30
+MAX_BILI_LIMIT = 20
+MAX_DAYS = 90
+MAX_OUTPUT_CHARS = 8000
+
+BLOCK_TAG_RE = re.compile(r"</?(?:p|div|br|li|h[1-6]|tr)[^>]*>", re.IGNORECASE)
+TAG_RE = re.compile(r"<[^>]+>")
+MULTI_NL_RE = re.compile(r"\n{3,}")
+
+
+def _clean_inline(raw: str | None, max_len: int = 240) -> str:
+    if not raw:
+        return ""
+    text = TAG_RE.sub(" ", str(raw))
+    text = html.unescape(text)
+    text = " ".join(text.split())
+    if len(text) > max_len:
+        return text[:max_len] + "…"
+    return text
+
+
+def _html_to_text(raw_html: str | None, max_len: int = 2600) -> str:
+    if not raw_html:
+        return ""
+    text = re.sub(
+        r"<h[1-6][^>]*>(.*?)</h[1-6]>",
+        lambda m: f"\n【{_clean_inline(m.group(1), 80)}】\n",
+        raw_html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    text = BLOCK_TAG_RE.sub("\n", text)
+    text = TAG_RE.sub("", text)
+    text = html.unescape(text)
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    cleaned = "\n".join(line for line in lines if line)
+    cleaned = MULTI_NL_RE.sub("\n\n", cleaned).strip()
+    if len(cleaned) > max_len:
+        return cleaned[:max_len] + "\n…（正文已截断）"
+    return cleaned
+
+
+def _http_get_json(url: str) -> Dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECS) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+            if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                raw = gzip.decompress(raw)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise FileNotFoundError("not found") from e
+        if e.code == 403:
+            raise RuntimeError("目标接口返回 403 访问拦截，请稍后再试") from e
+        if e.code == 429:
+            raise RuntimeError("目标接口触发 429 限流，请稍后再试") from e
+        raise RuntimeError(f"请求失败: HTTP {e.code}") from e
+    except Exception as e:
+        raise RuntimeError(f"网络请求异常: {e}") from e
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as e:
+        raise RuntimeError(f"JSON 解析失败: {e}") from e
+    if not isinstance(data, dict):
+        raise RuntimeError("返回数据格式异常")
+    return data
+
+
+def _emit(text: str) -> None:
+    if len(text) > MAX_OUTPUT_CHARS:
+        text = text[:MAX_OUTPUT_CHARS] + "\n...（输出已截断）"
+    print(text)
+
+
+def _format_list_items(header: str, items: List[Dict[str, Any]], has_more: bool) -> str:
+    lines = [header]
+    for i, it in enumerate(items, 1):
+        title = _clean_inline(it.get("title"), 80)
+        slug = _clean_inline(it.get("slug"), 80)
+        updated = str(it.get("updated_at") or "")[:10]
+        tags = [str(t) for t in (it.get("tags") or [])[:4] if t]
+        aliases = [str(a) for a in (it.get("aliases") or [])[:3] if a]
+        summary = _clean_inline(it.get("summary"), 160)
+        slug_hint = f" (slug: {slug})" if slug and slug != title else ""
+        tag_str = f" [{' / '.join(tags)}]" if tags else ""
+        date_str = f" ({updated})" if updated else ""
+        lines.append(f"{i:2d}. {title}{slug_hint}{tag_str}{date_str}")
+        if aliases:
+            lines.append(f"    别名: {' / '.join(aliases)}")
+        if summary:
+            lines.append(f"    摘要: {summary}")
+    if has_more:
+        lines.append("（还有更多词条，可用 --offset 翻页或用 detail <slug> 查单条详情）")
+    return "\n".join(lines)
+
+
+def handle_search(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="memescope search", add_help=True)
+    p.add_argument("query", help="要查询的网络热梗、黑话或关键词")
+    p.add_argument("--limit", type=int, default=5)
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    query = args.query.strip()
+    if not query:
+        sys.stderr.write("搜索词不能为空\n")
+        return 2
+
+    limit = max(1, min(MAX_LIMIT, args.limit))
+    offset = max(0, args.offset)
+    qs = urllib.parse.urlencode({"q": query, "limit": limit, "offset": offset})
+    url = f"{CNMEME_BASE}/api/v1/public/memes?{qs}"
+
+    try:
+        data = _http_get_json(url)
+    except RuntimeError as e:
+        sys.stderr.write(f"{e}\n")
+        return 1
+
+    items = data.get("items") or []
+    has_more = bool(data.get("has_more"))
+    if args.json:
+        _emit(
+            json.dumps(
+                {"query": query, "count": len(items), "has_more": has_more, "items": items},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if not items:
+        _emit(f"cnmeme.wiki 未查到「{query}」相关词条（不知道出处时不要硬编，按自然语境接话即可）")
+        return 0
+
+    _emit(_format_list_items(f"cnmeme.wiki 检索「{query}」（命中 {len(items)} 条）", items, has_more))
+    return 0
+
+
+def handle_detail(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="memescope detail", add_help=True)
+    p.add_argument("slug", help="词条 slug（建议直接使用 search/recent 返回的 slug）")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    slug = args.slug.strip()
+    if not slug or "/" in slug or "\\" in slug or ".." in slug:
+        sys.stderr.write("slug 格式无效\n")
+        return 2
+
+    url = f"{CNMEME_BASE}/api/v1/public/memes/{urllib.parse.quote(slug, safe='')}"
+    try:
+        data = _http_get_json(url)
+    except FileNotFoundError:
+        _emit(f"cnmeme.wiki 未找到词条「{slug}」（可先用 search 搜索准确 slug）")
+        return 0
+    except RuntimeError as e:
+        sys.stderr.write(f"{e}\n")
+        return 1
+
+    item = data.get("item") if isinstance(data.get("item"), dict) else data
+    if args.json:
+        _emit(json.dumps(item, ensure_ascii=False, indent=2))
+        return 0
+
+    title = _clean_inline(item.get("title") or slug, 100)
+    real_slug = _clean_inline(item.get("slug") or slug, 100)
+    updated = str(item.get("updated_at") or "")[:10]
+    tags = [str(t) for t in (item.get("tags") or [])[:8] if t]
+    aliases = [str(a) for a in (item.get("aliases") or [])[:8] if a]
+    keywords = [str(k) for k in (item.get("keywords") or [])[:10] if k]
+    body = _html_to_text(item.get("content_html")) or _clean_inline(item.get("summary"), 1200)
+    src = item.get("source_video") if isinstance(item.get("source_video"), dict) else None
+
+    lines = [f"梗词条：{title}（slug: {real_slug}｜更新: {updated or '未知'}）"]
+    if aliases:
+        lines.append(f"别名：{' / '.join(aliases)}")
+    if tags:
+        lines.append(f"标签：{' / '.join(tags)}")
+    if keywords:
+        lines.append(f"关键词：{' / '.join(keywords)}")
+    if src and src.get("bvid"):
+        creator = _clean_inline(src.get("creator_name"), 40)
+        vtitle = _clean_inline(src.get("title"), 80)
+        lines.append(f"溯源视频：{src['bvid']}（{vtitle}" + (f" · @{creator}）" if creator else "）"))
+    if body:
+        lines.append("")
+        lines.append(body)
+    _emit("\n".join(lines))
+    return 0
+
+
+def handle_recent(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="memescope recent", add_help=True)
+    p.add_argument("--days", type=int, default=14, help="拉取最近 N 天更新的词条（1~90）")
+    p.add_argument("--since", default="", help="显式指定 ISO8601 起始时间（如 2026-12-15T00:00:00Z）")
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    limit = max(1, min(MAX_LIMIT, args.limit))
+    offset = max(0, args.offset)
+    since = args.since.strip()
+    if not since:
+        days = max(1, min(MAX_DAYS, args.days))
+        cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
+        since = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    qs = urllib.parse.urlencode({"updated_since": since, "limit": limit, "offset": offset})
+    url = f"{CNMEME_BASE}/api/v1/public/memes?{qs}"
+
+    try:
+        data = _http_get_json(url)
+    except RuntimeError as e:
+        sys.stderr.write(f"{e}\n")
+        return 1
+
+    items = data.get("items") or []
+    has_more = bool(data.get("has_more"))
+    if args.json:
+        _emit(
+            json.dumps(
+                {"updated_since": since, "count": len(items), "has_more": has_more, "items": items},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if not items:
+        _emit(f"cnmeme.wiki 自 {since} 起暂无新更新词条")
+        return 0
+
+    _emit(_format_list_items(f"cnmeme.wiki 增量新梗（自 {since} 起，本页 {len(items)} 条）", items, has_more))
+    return 0
+
+
+def handle_hot(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="memescope hot", add_help=True)
+    p.add_argument("--limit", type=int, default=15)
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    limit = max(1, min(MAX_BILI_LIMIT, args.limit))
+    try:
+        data = _http_get_json(BILI_HOTWORD_URL)
+    except RuntimeError as e:
+        sys.stderr.write(f"{e}\n")
+        return 1
+
+    raw_list = data.get("list") or []
+    words: List[Dict[str, Any]] = []
+    for item in raw_list[:limit]:
+        if not isinstance(item, dict):
+            continue
+        kw = _clean_inline(item.get("show_name") or item.get("keyword"), 80)
+        if kw:
+            words.append({"keyword": kw, "raw_keyword": _clean_inline(item.get("keyword"), 80)})
+
+    if args.json:
+        _emit(json.dumps({"source": "bilibili_hotword", "count": len(words), "items": words}, ensure_ascii=False, indent=2))
+        return 0
+
+    lines = [f"B站公开热搜词（共 {len(words)} 条）"]
+    for i, w in enumerate(words, 1):
+        lines.append(f"{i:2d}. {w['keyword']}")
+    _emit("\n".join(lines))
+    return 0
+
+
+def run_self_test() -> int:
+    for forbidden in ("submit", "edit", "upload", "register", "delete"):
+        proc = subprocess.run(
+            [sys.executable, __file__, forbidden],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.returncode != 0, f"Expected failure for {forbidden}"
+
+    proc_traversal = subprocess.run(
+        [sys.executable, __file__, "detail", "../etc/passwd"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc_traversal.returncode != 0
+
+    parsed = _html_to_text("<h2>来源</h2><p>测试&amp;内容</p><h2>用法</h2><p>第二段</p>")
+    assert "【来源】" in parsed and "测试&内容" in parsed and "【用法】" in parsed
+    assert _clean_inline("<b>abc</b>  def") == "abc def"
+    print("MEMESCOPE_SELF_TEST_PASS")
+    return 0
+
+
+def main(argv: Sequence[str]) -> int:
+    if len(argv) == 2 and argv[1] == "--self-test":
+        return run_self_test()
+
+    if len(argv) < 2:
+        sys.stderr.write(
+            "用法: memescope <search|detail|recent|hot> ...\n"
+            "  memescope search \"<热梗关键词>\" [--limit 5]\n"
+            "  memescope detail \"<slug>\"\n"
+            "  memescope recent [--days 14] [--since ISO8601] [--limit 20]\n"
+            "  memescope hot [--limit 15]\n"
+        )
+        return 2
+
+    sub = argv[1]
+    rest = list(argv[2:])
+    if sub == "search":
+        return handle_search(rest)
+    if sub == "detail":
+        return handle_detail(rest)
+    if sub == "recent":
+        return handle_recent(rest)
+    if sub == "hot":
+        return handle_hot(rest)
+
+    sys.stderr.write(f"未知只读子命令: {sub}（仅支持 search|detail|recent|hot）\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

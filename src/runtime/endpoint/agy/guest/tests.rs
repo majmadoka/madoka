@@ -13,6 +13,7 @@ fn test_tools() -> RuntimeToolPaths {
         xscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/xscope"),
         linuxdoscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/linuxdoscope"),
         imgscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/imgscope"),
+        memescope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/memescope"),
         guest_skills_dir: None,
         net_recover_bin: std::path::PathBuf::from("/opt/madoka/scripts/runtime/agy-net-recover.py"),
     }
@@ -151,6 +152,13 @@ fn guest_scoped_settings_lock_command_regex_to_scope_and_dir() {
     );
     assert!(
         allow.contains(&expected_linuxdo_rule.as_str()),
+        "allow rules were: {allow:?}"
+    );
+    let expected_meme_rule = format!(
+        "command(regex:^/opt/madoka/scripts/core/memescope (search|detail|recent|hot){SAFE_GUEST_CMD_ARGS_RE})"
+    );
+    assert!(
+        allow.contains(&expected_meme_rule.as_str()),
         "allow rules were: {allow:?}"
     );
     assert!(allow.contains(&"read_file(/tmp/madoka-media/turn-99)"));
@@ -412,6 +420,11 @@ fn guest_scoped_settings_allow_guest_skills_dir_and_content_scopes_while_denying
         allow
             .iter()
             .any(|r| r.contains("linuxdoscope") && r.contains("feed"))
+    );
+    assert!(
+        allow
+            .iter()
+            .any(|r| r.contains("memescope") && r.contains("(search|detail|recent|hot)"))
     );
     assert!(deny.contains(&"read_file(/Users)"));
 }

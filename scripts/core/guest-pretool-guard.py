@@ -35,6 +35,7 @@ DYSCOPE_BIN = os.environ.get("MADOKA_DYSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / 
 XSCOPE_BIN = os.environ.get("MADOKA_XSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "xscope"))
 LINUXDOSCOPE_BIN = os.environ.get("MADOKA_LINUXDOSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "linuxdoscope"))
 IMGSCOPE_BIN = os.environ.get("MADOKA_IMGSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "imgscope"))
+MEMESCOPE_BIN = os.environ.get("MADOKA_MEMESCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "memescope"))
 
 ALLOWED_SKILL_DOC_EXTS = {".md", ".txt"}
 
@@ -211,6 +212,15 @@ def _is_allowed_command(
         if re.match(img_pat, cmd):
             return True
 
+        meme_pat = (
+            r"^"
+            + re.escape(MEMESCOPE_BIN)
+            + r" (search|detail|recent|hot)"
+            + _SAFE_ARGS_RE
+        )
+        if re.match(meme_pat, cmd):
+            return True
+
     for repo_id in repo_ids:
         rid = repo_id.strip()
         if not rid:
@@ -246,6 +256,7 @@ def _available_tools_hint(scope: str, media_dir: str, repo_ids: List[str]) -> st
         parts.append(f"{DYSCOPE_BIN} --media-dir {media_dir} <info|download> <抖音链接>（抖音零登录直连读文案、视频抽帧/提音轨与图集无水印图）")
         parts.append(f"{XSCOPE_BIN} --media-dir {media_dir} <info|download> <X/Twitter链接>（X/Twitter零登录只读看推文与配图）")
         parts.append(f"{LINUXDOSCOPE_BIN} feed <top|latest|develop|resource|gossip|general|welfare>（LINUX DO 公开只读 RSS）")
+        parts.append(f"{MEMESCOPE_BIN} <search|detail|recent|hot>（中文网络热梗/黑话零登录只读速查，cnmeme.wiki）")
         parts.append(f"{HTMLSCOPE_BIN} --media-dir {media_dir} render --file {media_dir}/work/<名称>.html（断网沙箱将HTML渲染成PNG）")
         parts.append("invoke_subagent(TypeName='image-generator')（原生生图）")
     if repo_ids:

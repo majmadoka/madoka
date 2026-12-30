@@ -90,6 +90,7 @@ pub fn apply_runtime_env(cmd: &mut Command, cfg: &AppConfig, req: Option<&AgentR
         cmd.env("MADOKA_XSCOPE_BIN", &tools.xscope_bin);
         cmd.env("MADOKA_LINUXDOSCOPE_BIN", &tools.linuxdoscope_bin);
         cmd.env("MADOKA_IMGSCOPE_BIN", &tools.imgscope_bin);
+        cmd.env("MADOKA_MEMESCOPE_BIN", &tools.memescope_bin);
 
         if let Some(dir) = req.media_dir {
             cmd.env("MADOKA_GUEST_MEDIA_DIR", dir);

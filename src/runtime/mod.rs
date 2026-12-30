@@ -118,6 +118,7 @@ pub struct RuntimeToolPaths {
     pub xscope_bin: PathBuf,
     pub linuxdoscope_bin: PathBuf,
     pub imgscope_bin: PathBuf,
+    pub memescope_bin: PathBuf,
     pub guest_skills_dir: Option<PathBuf>,
     pub net_recover_bin: PathBuf,
 }

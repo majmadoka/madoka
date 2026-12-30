@@ -171,6 +171,13 @@ impl GuestPolicy {
             ) {
                 return true;
             }
+            if matches_scoped_prefix(
+                cmd,
+                &self.tools.memescope_bin.to_string_lossy(),
+                &["search", "detail", "recent", "hot"],
+            ) {
+                return true;
+            }
         }
 
         for repo_id in &self.repo_ids {
@@ -352,6 +359,7 @@ mod tests {
             xscope_bin: PathBuf::from("/opt/madoka/scripts/core/xscope"),
             linuxdoscope_bin: PathBuf::from("/opt/madoka/scripts/core/linuxdoscope"),
             imgscope_bin: PathBuf::from("/opt/madoka/scripts/core/imgscope"),
+            memescope_bin: PathBuf::from("/opt/madoka/scripts/core/memescope"),
             guest_skills_dir: None,
             net_recover_bin: PathBuf::from("/opt/madoka/scripts/runtime/agy-net-recover.py"),
         }

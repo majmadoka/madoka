@@ -204,6 +204,13 @@ pub fn build_guest_scoped_settings(
         );
         allow.push(serde_json::Value::String(img_rule));
 
+        let memescope_str = tools.memescope_bin.to_string_lossy();
+        let meme_bin_re = escape_regex_literal(&memescope_str);
+        let meme_rule = format!(
+            "command(regex:^{meme_bin_re} (search|detail|recent|hot){SAFE_GUEST_CMD_ARGS_RE})"
+        );
+        allow.push(serde_json::Value::String(meme_rule));
+
         let work_dir = media_dir.join("work");
         let work_str = work_dir.to_string_lossy();
         allow.push(serde_json::Value::String(format!("write_file({work_str})")));

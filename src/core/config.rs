@@ -2197,6 +2197,10 @@ impl AppConfig {
         self.scripts_dir.join("core/imgscope")
     }
 
+    pub fn memescope_bin(&self) -> PathBuf {
+        self.scripts_dir.join("core/memescope")
+    }
+
     pub fn guest_skills_staging_dir(&self) -> PathBuf {
         if let Ok(raw) = env::var("MADOKA_GUEST_SKILLS_DIR") {
             let trimmed = raw.trim();
@@ -2280,6 +2284,7 @@ impl AppConfig {
             xscope_bin: self.xscope_bin(),
             linuxdoscope_bin: self.linuxdoscope_bin(),
             imgscope_bin: self.imgscope_bin(),
+            memescope_bin: self.memescope_bin(),
             guest_skills_dir: None,
             net_recover_bin: self.agy_net_recover_bin(),
         }
