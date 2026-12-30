@@ -197,6 +197,35 @@ impl ActiveTurnRegistry {
             .any(|(k, slot)| k.ends_with(&suffix) && slot.active.is_some())
     }
 
+    /// Force-abort every active foreground turn (including `SendingReply` phase) and drop
+    /// every queued batch belonging to `group_id`. Used when the bot is muted in that group.
+    fn abort_group_turns(&self, group_id: i64) -> GroupAbortSummary {
+        let suffix = format!(":group:{group_id}");
+        let mut summary = GroupAbortSummary::default();
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        for (chat_key, slot) in map.iter_mut() {
+            if !chat_key.ends_with(&suffix) {
+                continue;
+            }
+            if let Some(entry) = slot.active.as_mut() {
+                if !entry.interrupted {
+                    entry.interrupted = true;
+                    let _ = entry.interrupt_tx.send(true);
+                }
+                summary.had_active_foreground = true;
+                if summary.interrupted_preview.is_none() {
+                    summary.interrupted_preview = Some(entry.snapshot.prompt_preview.clone());
+                    summary.interrupted_sender = Some(entry.snapshot.sender_label.clone());
+                }
+            }
+            if !slot.queued_batches.is_empty() {
+                summary.cancelled_queued += slot.queued_batches.len();
+                slot.queued_batches.clear();
+            }
+        }
+        summary
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn register_foreground(
         self: &Arc<Self>,
@@ -458,6 +487,356 @@ impl ActiveTurnRegistry {
             .filter(|n| now.saturating_duration_since(n.recorded_at) <= SIDE_NOTE_TTL)
             .collect()
     }
+}
+
+#[derive(Debug, Default, Clone)]
+struct GroupAbortSummary {
+    had_active_foreground: bool,
+    interrupted_preview: Option<String>,
+    interrupted_sender: Option<String>,
+    cancelled_queued: usize,
+}
+
+/// SnowLuma maps QQ NT whole-group ban duration `0xFFFF_FFFF` (`4294967295`) to `i32::MAX`.
+const WHOLE_GROUP_BAN_DURATION_SENTINEL: u64 = i32::MAX as u64;
+const UNMUTE_SETTLE_DELAY: Duration = Duration::from_millis(1500);
+const UNMUTE_EXPIRY_GRACE_SECS: u64 = 2;
+const MIN_GROUP_CONTEXT_RING_CAP: usize = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupBanKind {
+    SelfBan,
+    WholeGroupBan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnmuteReason {
+    ExplicitLift,
+    DurationExpired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GroupBanNotice {
+    group_id: i64,
+    self_id: i64,
+    operator_id: Option<i64>,
+    kind: GroupBanKind,
+    is_ban: bool,
+    duration_secs: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct GroupMuteInterruptedInfo {
+    had_active_foreground: bool,
+    interrupted_preview: Option<String>,
+    interrupted_sender: Option<String>,
+    cancelled_queued: usize,
+    cancelled_bursts: usize,
+    cancelled_proactive: bool,
+}
+
+impl GroupMuteInterruptedInfo {
+    fn has_meaningful_work(&self) -> bool {
+        self.had_active_foreground
+            || self.cancelled_queued > 0
+            || self.cancelled_bursts > 0
+            || self.cancelled_proactive
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GroupUnmuteEvent {
+    group_id: i64,
+    kind: GroupBanKind,
+    reason: UnmuteReason,
+    operator_id: Option<i64>,
+    muted_duration_secs: u64,
+    requested_duration_secs: u64,
+    interrupted: Option<GroupMuteInterruptedInfo>,
+}
+
+struct GroupMuteSlot {
+    self_muted: bool,
+    whole_group_muted: bool,
+    self_ban_generation: u64,
+    muted_at: Option<Instant>,
+    last_kind: GroupBanKind,
+    operator_id: Option<i64>,
+    requested_duration_secs: u64,
+    interrupted: Option<GroupMuteInterruptedInfo>,
+    cancel_tx: watch::Sender<bool>,
+}
+
+impl GroupMuteSlot {
+    fn new() -> Self {
+        let (cancel_tx, _) = watch::channel(false);
+        Self {
+            self_muted: false,
+            whole_group_muted: false,
+            self_ban_generation: 0,
+            muted_at: None,
+            last_kind: GroupBanKind::SelfBan,
+            operator_id: None,
+            requested_duration_secs: 0,
+            interrupted: None,
+            cancel_tx,
+        }
+    }
+
+    fn is_muted(&self) -> bool {
+        self.self_muted || self.whole_group_muted
+    }
+
+    fn reset_unmuted_channel(&mut self) {
+        let (fresh_tx, _) = watch::channel(false);
+        self.cancel_tx = fresh_tx;
+        self.muted_at = None;
+        self.operator_id = None;
+        self.requested_duration_secs = 0;
+        self.interrupted = None;
+    }
+}
+
+struct GroupMuteTracker {
+    slots: StdMutex<HashMap<i64, GroupMuteSlot>>,
+}
+
+impl GroupMuteTracker {
+    fn new() -> Self {
+        Self {
+            slots: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn is_muted(&self, group_id: i64) -> bool {
+        let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&group_id).is_some_and(GroupMuteSlot::is_muted)
+    }
+
+    fn cancel_receiver(&self, group_id: i64) -> watch::Receiver<bool> {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = map.entry(group_id).or_insert_with(GroupMuteSlot::new);
+        slot.cancel_tx.subscribe()
+    }
+
+    /// Record a mute event and immediately broadcast cancellation to every in-flight task
+    /// subscribed to this group's mute channel.
+    /// Returns `(newly_muted, self_ban_generation)`.
+    fn record_ban(
+        &self,
+        group_id: i64,
+        kind: GroupBanKind,
+        operator_id: Option<i64>,
+        duration_secs: u64,
+        now: Instant,
+    ) -> (bool, u64) {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = map.entry(group_id).or_insert_with(GroupMuteSlot::new);
+        let was_muted = slot.is_muted();
+        match kind {
+            GroupBanKind::SelfBan => {
+                slot.self_muted = true;
+                slot.self_ban_generation = slot.self_ban_generation.saturating_add(1);
+                slot.requested_duration_secs = duration_secs;
+            }
+            GroupBanKind::WholeGroupBan => {
+                slot.whole_group_muted = true;
+                if !slot.self_muted {
+                    slot.requested_duration_secs = 0;
+                }
+            }
+        }
+        if !was_muted {
+            slot.muted_at = Some(now);
+            slot.interrupted = None;
+        }
+        slot.last_kind = kind;
+        if operator_id.is_some() {
+            slot.operator_id = operator_id;
+        }
+        let _ = slot.cancel_tx.send(true);
+        (!was_muted, slot.self_ban_generation)
+    }
+
+    fn attach_interrupted_info(&self, group_id: i64, info: GroupMuteInterruptedInfo) {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = map.get_mut(&group_id) else {
+            return;
+        };
+        if !slot.is_muted() {
+            return;
+        }
+        let replace = match slot.interrupted.as_ref() {
+            None => true,
+            Some(existing) => !existing.has_meaningful_work() && info.has_meaningful_work(),
+        };
+        if replace {
+            slot.interrupted = Some(info);
+        }
+    }
+
+    /// Record an explicit unmute notice (`lift_ban`). Emits `Some(GroupUnmuteEvent)` only when
+    /// the bot transitions from muted to completely unmuted.
+    fn record_lift(
+        &self,
+        group_id: i64,
+        kind: GroupBanKind,
+        operator_id: Option<i64>,
+        now: Instant,
+    ) -> Option<GroupUnmuteEvent> {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = map.get_mut(&group_id)?;
+        let was_muted = slot.is_muted();
+        match kind {
+            GroupBanKind::SelfBan => {
+                if !slot.self_muted {
+                    return None;
+                }
+                slot.self_muted = false;
+                slot.self_ban_generation = slot.self_ban_generation.saturating_add(1);
+            }
+            GroupBanKind::WholeGroupBan => {
+                if !slot.whole_group_muted {
+                    return None;
+                }
+                slot.whole_group_muted = false;
+            }
+        }
+        if !was_muted || slot.is_muted() {
+            return None;
+        }
+        let muted_duration_secs = slot
+            .muted_at
+            .map(|t| now.saturating_duration_since(t).as_secs())
+            .unwrap_or(0);
+        let ev = GroupUnmuteEvent {
+            group_id,
+            kind,
+            reason: UnmuteReason::ExplicitLift,
+            operator_id: slot.operator_id.or(operator_id),
+            muted_duration_secs,
+            requested_duration_secs: slot.requested_duration_secs,
+            interrupted: slot.interrupted.clone(),
+        };
+        slot.reset_unmuted_channel();
+        Some(ev)
+    }
+
+    /// Called when the local timer for a finite self-mute expires. Guarded by
+    /// `expected_generation` so explicit lifts or renewed bans never double-trigger.
+    fn record_self_ban_expired(
+        &self,
+        group_id: i64,
+        expected_generation: u64,
+        now: Instant,
+    ) -> Option<GroupUnmuteEvent> {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = map.get_mut(&group_id)?;
+        if !slot.self_muted || slot.self_ban_generation != expected_generation {
+            return None;
+        }
+        slot.self_muted = false;
+        slot.self_ban_generation = slot.self_ban_generation.saturating_add(1);
+        if slot.is_muted() {
+            return None;
+        }
+        let muted_duration_secs = slot
+            .muted_at
+            .map(|t| now.saturating_duration_since(t).as_secs())
+            .unwrap_or(slot.requested_duration_secs);
+        let ev = GroupUnmuteEvent {
+            group_id,
+            kind: GroupBanKind::SelfBan,
+            reason: UnmuteReason::DurationExpired,
+            operator_id: slot.operator_id,
+            muted_duration_secs,
+            requested_duration_secs: slot.requested_duration_secs,
+            interrupted: slot.interrupted.clone(),
+        };
+        slot.reset_unmuted_channel();
+        Some(ev)
+    }
+}
+
+fn parse_group_ban_notice(
+    notice_type: &str,
+    json: &Value,
+    fallback_self_id: i64,
+) -> Option<GroupBanNotice> {
+    if notice_type != "group_ban" {
+        return None;
+    }
+    let group_id = json_i64(json.get("group_id")).filter(|&g| g > 0)?;
+    let user_id = json_i64(json.get("user_id")).unwrap_or(-1);
+    let operator_id = json_i64(json.get("operator_id")).filter(|&u| u > 0);
+    let self_id = json_i64(json.get("self_id"))
+        .filter(|&u| u > 0)
+        .unwrap_or(fallback_self_id);
+    let duration_secs = json_i64(json.get("duration"))
+        .map(|d| d.max(0) as u64)
+        .unwrap_or(0);
+    let sub_type = json
+        .get("sub_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+
+    let is_ban = match sub_type {
+        "ban" => duration_secs > 0,
+        "lift_ban" => false,
+        "" => duration_secs > 0,
+        _ => return None,
+    };
+
+    let kind = if user_id > 0 && self_id > 0 && user_id == self_id {
+        GroupBanKind::SelfBan
+    } else if user_id == 0 {
+        // SnowLuma maps unresolved UIDs to 0 as well as empty targetUid (whole-group ban).
+        // Whole-group ban carries sentinel duration 2147483647 (or 4294967295); ordinary
+        // individual bans with unresolved targetUid have finite durations and must be ignored.
+        if is_ban && duration_secs < WHOLE_GROUP_BAN_DURATION_SENTINEL {
+            return None;
+        }
+        GroupBanKind::WholeGroupBan
+    } else {
+        return None;
+    };
+
+    Some(GroupBanNotice {
+        group_id,
+        self_id,
+        operator_id,
+        kind,
+        is_ban,
+        duration_secs,
+    })
+}
+
+fn format_mute_duration_zh(secs: u64) -> String {
+    if secs == 0 {
+        return "几秒".to_string();
+    }
+    if secs < 60 {
+        return format!("{secs}秒");
+    }
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    let rem_secs = secs % 60;
+    let mut parts = Vec::new();
+    if days > 0 {
+        parts.push(format!("{days}天"));
+    }
+    if hours > 0 {
+        parts.push(format!("{hours}小时"));
+    }
+    if mins > 0 {
+        parts.push(format!("{mins}分钟"));
+    }
+    if days == 0 && hours == 0 && rem_secs > 0 {
+        parts.push(format!("{rem_secs}秒"));
+    }
+    parts.join("")
 }
 
 fn combine_any_cancel(
@@ -948,6 +1327,7 @@ struct AppCtx {
     group_context: GroupContextBuffer,
     loop_guard: GroupLoopGuard,
     proactive: Arc<ProactiveReplyTracker>,
+    group_mutes: Arc<GroupMuteTracker>,
 }
 
 static CTX: OnceLock<Arc<AppCtx>> = OnceLock::new();
@@ -973,11 +1353,15 @@ mod agy_plugin {
                             handle_message(ctx, bot, event).await;
                         }
                     });
-                    plugin::on_notice(move |event: Arc<NoticeEvent>| async move {
-                        let Some(ctx) = CTX.get().cloned() else {
-                            return;
-                        };
-                        handle_notice(ctx, event);
+                    let bot_for_notice = Arc::clone(&bot);
+                    plugin::on_notice(move |event: Arc<NoticeEvent>| {
+                        let bot = Arc::clone(&bot_for_notice);
+                        async move {
+                            let Some(ctx) = CTX.get().cloned() else {
+                                return;
+                            };
+                            handle_notice(ctx, bot, event);
+                        }
                     });
                     let bot_for_req = Arc::clone(&bot);
                     plugin::on_request(move |event: Arc<RequestEvent>| {
@@ -4669,7 +5053,199 @@ async fn record_gray_tip_notice_async(payload_json: String) {
     }
 }
 
-fn handle_notice(ctx: Arc<AppCtx>, event: Arc<NoticeEvent>) {
+fn cancel_group_bursts(ctx: &AppCtx, group_id: i64) -> usize {
+    let suffix = format!(":group:{group_id}");
+    let mut cancelled = 0usize;
+    let mut map = ctx.bursts.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, slot) in map.iter_mut() {
+        if !key.chat_key.ends_with(&suffix) {
+            continue;
+        }
+        if !slot.items.is_empty() {
+            cancelled += slot.items.len();
+            slot.items.clear();
+            slot.notify.notify_one();
+        }
+    }
+    cancelled
+}
+
+async fn is_bot_group_admin_or_owner(bot: &RuntimeBot, group_id: i64, self_id: i64) -> bool {
+    if group_id <= 0 || self_id <= 0 {
+        return false;
+    }
+    let resp = tokio::time::timeout(
+        Duration::from_millis(1500),
+        bot.send_api_return(
+            "get_group_member_info",
+            serde_json::json!({
+                "group_id": group_id,
+                "user_id": self_id,
+                "no_cache": false,
+            }),
+        ),
+    )
+    .await;
+    let Ok(Ok(api_ret)) = resp else {
+        return false;
+    };
+    if api_ret.retcode != 0 {
+        return false;
+    }
+    let role = api_ret
+        .data
+        .get("role")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    matches!(role, "owner" | "admin")
+}
+
+async fn resolve_group_member_label(bot: &RuntimeBot, group_id: i64, user_id: i64) -> String {
+    if group_id > 0 && user_id > 0 {
+        if let Ok(Ok(resp)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            bot.send_api_return(
+                "get_group_member_info",
+                serde_json::json!({
+                    "group_id": group_id,
+                    "user_id": user_id,
+                    "no_cache": false,
+                }),
+            ),
+        )
+        .await
+        {
+            if resp.retcode == 0 {
+                let card = resp
+                    .data
+                    .get("card")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let nick = resp
+                    .data
+                    .get("nickname")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(name) = card.or(nick) {
+                    return format_user_label(Some(name), user_id);
+                }
+            }
+        }
+    }
+    resolve_user_label(bot, user_id, None).await
+}
+
+fn apply_group_ban(ctx: &Arc<AppCtx>, bot: &Arc<RuntimeBot>, notice: &GroupBanNotice) {
+    let gid = notice.group_id;
+    let (newly_muted, generation) = ctx.group_mutes.record_ban(
+        gid,
+        notice.kind,
+        notice.operator_id,
+        notice.duration_secs,
+        Instant::now(),
+    );
+    let abort_summary = ctx.active_turns.abort_group_turns(gid);
+    let cancelled_bursts = cancel_group_bursts(ctx, gid);
+    let cancelled_proactive = ctx.proactive.cancel_in_flight(gid, "bot muted in group");
+
+    let info = GroupMuteInterruptedInfo {
+        had_active_foreground: abort_summary.had_active_foreground,
+        interrupted_preview: abort_summary.interrupted_preview,
+        interrupted_sender: abort_summary.interrupted_sender,
+        cancelled_queued: abort_summary.cancelled_queued,
+        cancelled_bursts,
+        cancelled_proactive,
+    };
+    ctx.group_mutes.attach_interrupted_info(gid, info.clone());
+
+    eprintln!(
+        "[mute] muted in group={gid} kind={:?} newly_muted={newly_muted} operator={:?} duration={}s aborted_fg={} queued={} bursts={} proactive={}",
+        notice.kind,
+        notice.operator_id,
+        notice.duration_secs,
+        info.had_active_foreground,
+        info.cancelled_queued,
+        info.cancelled_bursts,
+        info.cancelled_proactive
+    );
+
+    if notice.kind == GroupBanKind::SelfBan
+        && notice.duration_secs > 0
+        && notice.duration_secs < WHOLE_GROUP_BAN_DURATION_SENTINEL
+    {
+        let timer_ctx = Arc::clone(ctx);
+        let timer_bot = Arc::clone(bot);
+        let wait_secs = notice.duration_secs.saturating_add(UNMUTE_EXPIRY_GRACE_SECS);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+            if let Some(unmute_ev) =
+                timer_ctx
+                    .group_mutes
+                    .record_self_ban_expired(gid, generation, Instant::now())
+            {
+                eprintln!(
+                    "[mute] self-ban timer expired in group={gid} (gen={generation}, waited={wait_secs}s); scheduling recovery evaluation"
+                );
+                run_group_unmute_turn(timer_ctx, timer_bot, unmute_ev).await;
+            }
+        });
+    }
+}
+
+fn handle_notice(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<NoticeEvent>) {
+    if let Some(ban) =
+        parse_group_ban_notice(&event.notice_type, &event.original_json, event.self_id)
+    {
+        if ban.is_ban {
+            match ban.kind {
+                GroupBanKind::SelfBan => {
+                    apply_group_ban(&ctx, &bot, &ban);
+                }
+                GroupBanKind::WholeGroupBan => {
+                    let task_ctx = Arc::clone(&ctx);
+                    let task_bot = Arc::clone(&bot);
+                    tokio::spawn(async move {
+                        if is_bot_group_admin_or_owner(&task_bot, ban.group_id, ban.self_id).await {
+                            eprintln!(
+                                "[mute] ignored whole-group ban in group={} because bot is admin/owner",
+                                ban.group_id
+                            );
+                            return;
+                        }
+                        apply_group_ban(&task_ctx, &task_bot, &ban);
+                    });
+                }
+            }
+        } else if let Some(unmute_ev) = ctx.group_mutes.record_lift(
+            ban.group_id,
+            ban.kind,
+            ban.operator_id,
+            Instant::now(),
+        ) {
+            eprintln!(
+                "[mute] lifted in group={} kind={:?} operator={:?} elapsed={}s; scheduling recovery evaluation",
+                unmute_ev.group_id,
+                unmute_ev.kind,
+                unmute_ev.operator_id,
+                unmute_ev.muted_duration_secs
+            );
+            let task_ctx = Arc::clone(&ctx);
+            let task_bot = Arc::clone(&bot);
+            tokio::spawn(async move {
+                run_group_unmute_turn(task_ctx, task_bot, unmute_ev).await;
+            });
+        } else {
+            eprintln!(
+                "[mute] received lift_ban in group={} kind={:?} (not fully unmuted or not previously muted)",
+                ban.group_id, ban.kind
+            );
+        }
+        return;
+    }
+
     if let Some(key) = parse_recall_notice_fields(&event.notice_type, &event.original_json) {
         if let RecallScope::Group(gid) = key.scope {
             ctx.group_context.remove_message(gid, key.message_id);
@@ -4817,14 +5393,22 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             return;
         }
     }
-    let mut quoted = if let Some(reply_id) = incoming.reply_msg_id {
-        tokio::select! {
-            biased;
-            _ = wait_cancelled(&mut cancel_rx) => {
-                eprintln!("[recall] silently interrupted during quote fetch: {recall_key:?}");
-                return;
+    let is_group_muted_now = is_group
+        && event
+            .group_id
+            .is_some_and(|gid| ctx.group_mutes.is_muted(gid));
+    let mut quoted = if !is_group_muted_now {
+        if let Some(reply_id) = incoming.reply_msg_id {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel_rx) => {
+                    eprintln!("[recall] silently interrupted during quote fetch: {recall_key:?}");
+                    return;
+                }
+                q = fetch_quoted_message(&bot, reply_id) => q,
             }
-            q = fetch_quoted_message(&bot, reply_id) => q,
+        } else {
+            None
         }
     } else {
         None
@@ -4867,12 +5451,16 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 .as_ref()
                 .map(|p| p.clamped_context_messages().saturating_add(16))
                 .unwrap_or(0);
-            if ctx_limit.is_some() || proactive_cfg.is_some() {
-                let cap = ctx_limit
+            let cap = if ctx_limit.is_some() || proactive_cfg.is_some() {
+                ctx_limit
                     .unwrap_or(0)
                     .saturating_mul(2)
                     .max(proactive_need)
-                    .max(64);
+                    .max(64)
+            } else {
+                MIN_GROUP_CONTEXT_RING_CAP
+            };
+            {
                 let summary = summarize_group_context_text(&event, &incoming);
                 if !summary.is_empty() {
                     let triggered_by = parsed_cmd.as_ref().map(|_| {
@@ -4923,6 +5511,16 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             }
             ctx.proactive
                 .observe_message(gid, i64::from(event.message_id));
+            if ctx.group_mutes.is_muted(gid) {
+                if parsed_cmd.is_some() {
+                    eprintln!(
+                        "[mute] suppressed incoming group trigger while muted in group={gid} from user={}",
+                        event.user_id
+                    );
+                }
+                return;
+            }
+            cancel_rx = combine_any_cancel(cancel_rx, ctx.group_mutes.cancel_receiver(gid));
         }
     }
 
@@ -7748,9 +8346,9 @@ async fn run_proactive_banter_turn(
     ticket: ProactiveTriggerTicket,
 ) {
     let _in_flight_guard = ticket.guard;
-    let mut cancel_rx = ticket.cancel_rx;
+    let mut cancel_rx = combine_any_cancel(ticket.cancel_rx, ctx.group_mutes.cancel_receiver(gid));
 
-    if !ctx.cfg.allows_banter_in_group(gid) || is_cancelled(&cancel_rx) {
+    if !ctx.cfg.allows_banter_in_group(gid) || ctx.group_mutes.is_muted(gid) || is_cancelled(&cancel_rx) {
         return;
     }
 
@@ -7937,9 +8535,12 @@ async fn run_proactive_banter_turn(
                 max_stale,
             ) {
                 Ok(elapsed) => {
-                    if is_cancelled(&cancel_rx) || ctx.active_turns.has_active_group(gid) {
+                    if is_cancelled(&cancel_rx)
+                        || ctx.group_mutes.is_muted(gid)
+                        || ctx.active_turns.has_active_group(gid)
+                    {
                         eprintln!(
-                            "[proactive] aborted right before send in group={gid} (run_id={}): cancelled or foreground active",
+                            "[proactive] aborted right before send in group={gid} (run_id={}): cancelled, muted, or foreground active",
                             ticket.run_id
                         );
                         return;
@@ -7982,6 +8583,333 @@ async fn run_proactive_banter_turn(
                 "[proactive] suppressed runtime error in group={gid} (run_id={}): {err}",
                 ticket.run_id
             );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_group_unmute_prompt(
+    gid: i64,
+    group_label: &str,
+    unmute_ev: &GroupUnmuteEvent,
+    operator_label: Option<&str>,
+    recent: &[GroupContextEntry],
+    banter_enabled: bool,
+    banter_block: Option<&str>,
+    peer_prompt: Option<&str>,
+    forward_threshold_hint: Option<&str>,
+    qqscope_tool_hint: Option<&str>,
+) -> String {
+    let mut prompt = String::new();
+    if banter_enabled {
+        prompt.push_str(&format!(
+            "[群聊 {group_label} | 刚解除禁言恢复发言 · 串子模式已开启]\n"
+        ));
+    } else {
+        prompt.push_str(&format!(
+            "[群聊 {group_label} | 刚解除禁言恢复发言]\n"
+        ));
+    }
+    if let Some(tool_hint) = qqscope_tool_hint {
+        prompt.push_str(tool_hint);
+    }
+    if let Some(pp) = peer_prompt {
+        prompt.push_str(&format!("[当前群专属系统提示词：\n{pp}\n]\n"));
+    }
+    if let Some(hint) = forward_threshold_hint {
+        prompt.push_str(hint);
+    }
+    if banter_enabled {
+        if let Some(block) = banter_block {
+            prompt.push_str(block);
+        }
+    }
+
+    let kind_desc = match unmute_ev.kind {
+        GroupBanKind::SelfBan => "单人禁言",
+        GroupBanKind::WholeGroupBan => "全员禁言",
+    };
+    let reason_desc = match unmute_ev.reason {
+        UnmuteReason::ExplicitLift => "管理员手动解禁",
+        UnmuteReason::DurationExpired => "禁言时长自然到期自动恢复",
+    };
+    let effective_secs = if unmute_ev.muted_duration_secs > 0 {
+        unmute_ev.muted_duration_secs
+    } else {
+        unmute_ev.requested_duration_secs
+    };
+    let duration_desc = format_mute_duration_zh(effective_secs);
+    let operator_desc = operator_label.unwrap_or("群管理员");
+
+    prompt.push_str(&format!(
+        "[禁言/解禁事件详情：你在群 {group_label}（{gid}）里刚才遭遇「{kind_desc}」（操作者：{operator_desc}，实际持续约 {duration_desc}），现已通过「{reason_desc}」恢复发言。]\n"
+    ));
+
+    if let Some(interrupted) = unmute_ev.interrupted.as_ref() {
+        if interrupted.has_meaningful_work() {
+            let mut details = Vec::new();
+            if interrupted.had_active_foreground {
+                let sender = interrupted
+                    .interrupted_sender
+                    .as_deref()
+                    .unwrap_or("群友");
+                let preview = interrupted
+                    .interrupted_preview
+                    .as_deref()
+                    .unwrap_or("（无内容预览）");
+                details.push(format!("打断了正在回复 {sender} 的任务「{preview}」"));
+            }
+            if interrupted.cancelled_queued > 0 {
+                details.push(format!(
+                    "清掉了 {} 条排队等待处理的消息",
+                    interrupted.cancelled_queued
+                ));
+            }
+            if interrupted.cancelled_bursts > 0 {
+                details.push(format!(
+                    "清掉了 {} 条连发防抖中的消息",
+                    interrupted.cancelled_bursts
+                ));
+            }
+            if interrupted.cancelled_proactive {
+                details.push("中止了正在进行中的主动冒泡".to_string());
+            }
+            prompt.push_str(&format!(
+                "[被禁言瞬间中止的任务：{}]\n",
+                details.join("；")
+            ));
+        } else {
+            prompt.push_str("[被禁言瞬间状态：当时你并未在处理前台回复]\n");
+        }
+    }
+
+    if !recent.is_empty() {
+        prompt.push_str(&format!(
+            "[本群最近 {} 条群聊记录（包含禁言前与禁言期间的对话，按时间从早到晚排列）：\n",
+            recent.len()
+        ));
+        for entry in recent {
+            let time_part = match format_hhmm_cst(entry.time_secs) {
+                Some(hhmm) => format!("[{hhmm}] "),
+                None => String::new(),
+            };
+            let reply_part = match entry.reply_hint.as_deref() {
+                Some(hint) if !hint.is_empty() => format!(" [回复 {hint}]"),
+                _ => String::new(),
+            };
+            prompt.push_str(&format!(
+                "- [#{}] {time_part}{}({}){reply_part}: {}\n",
+                entry.message_id, entry.sender_name, entry.sender_id, entry.text
+            ));
+        }
+        prompt.push_str("]\n");
+    } else {
+        prompt.push_str("[本群近期暂无缓存群聊记录]\n");
+    }
+
+    if banter_enabled {
+        prompt.push_str(
+            "【解禁评估任务（串子模式）】你刚从禁言里被放出来，请结合上面的禁言经过与最近群聊记录，自己决定要不要冒一句泡：\n\
+1. **顺势吐槽捂嘴**：如果气氛轻松/是在玩梗闹着玩，完全可以趁刚放出来，用串子模式的冷面反差或极简抽象短句吐槽一句（类似「唉大手，唉捂嘴，唉急了」那种味儿，结合当下语境和谁禁的你自由发挥，简短利落，千万别写长文、别播报事件详情、别带客服腔）；\n\
+2. **续上被打断的话题**：如果刚才被禁言前正好打断了一个有意思或还没聊完的话题，也可以顺手续上（或先轻飘飘吐槽一句被捂嘴再接话）；\n\
+3. **指定引用或空发**：如果想对着某条消息接话，在最开头写 `[reply:<消息ID>]`；想直接往群里空发一句独立气泡，写 `[noquote]`（或不写 `[reply:...]`）；也可搭配单发 `[sticker:ID]`、`[poke:QQ号]` 或 `qqscope ... react`；\n\
+4. **适时沉默**：如果群里早已彻底翻篇冷场、或者正在聊严肃正事/认真求助不适合突然插嘴，直接只输出 `[[noreply]]` 继续潜水。\n",
+        );
+    } else {
+        prompt.push_str(
+            "【解禁评估任务】你刚在群里解除禁言恢复发言，请结合上面的禁言经过与最近群聊记录，判断是否需要说话：\n\
+1. **续上被打断的话题**：如果被禁言瞬间正好打断了群友问你的问题或还没说完的事，且现在群里还没有解决、也没彻底翻篇，可以温和自然地把刚才的话题续上（针对某条消息可在最开头写 `[reply:<消息ID>]`，直接冒泡则写 `[noquote]` 或不写）；\n\
+2. **轻松打趣/接茬**：如果刚才明显是熟人开玩笑禁着玩且群里还在聊这事，也可以轻巧自然地冒一句短气泡；\n\
+3. **不打扰原则**：如果本来就没被打断什么、话题早已翻篇或没必要突然冒出来打扰大家，直接只输出 `[[noreply]]`。\n",
+        );
+    }
+    prompt
+}
+
+async fn run_group_unmute_turn(
+    ctx: Arc<AppCtx>,
+    bot: Arc<RuntimeBot>,
+    unmute_ev: GroupUnmuteEvent,
+) {
+    let gid = unmute_ev.group_id;
+    if !ctx.cfg.is_allowed(true, Some(gid), 0) {
+        eprintln!("[mute] skipped unmute evaluation in non-allowed group={gid}");
+        return;
+    }
+
+    let mut cancel_rx = ctx.group_mutes.cancel_receiver(gid);
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => {
+            eprintln!("[mute] aborted unmute evaluation during settle delay in group={gid}: re-muted");
+            return;
+        }
+        _ = tokio::time::sleep(UNMUTE_SETTLE_DELAY) => {}
+    }
+
+    if is_cancelled(&cancel_rx)
+        || ctx.group_mutes.is_muted(gid)
+        || ctx.active_turns.has_active_group(gid)
+    {
+        eprintln!(
+            "[mute] skipped unmute evaluation in group={gid}: re-muted or foreground already active"
+        );
+        return;
+    }
+
+    let (_group_name, group_label) = resolve_group_name_and_label(&bot, gid).await;
+    let operator_label = match unmute_ev.operator_id {
+        Some(op_id) if op_id > 0 => Some(resolve_group_member_label(&bot, gid, op_id).await),
+        _ => None,
+    };
+
+    if is_cancelled(&cancel_rx)
+        || ctx.group_mutes.is_muted(gid)
+        || ctx.active_turns.has_active_group(gid)
+    {
+        return;
+    }
+
+    let recent = ctx.group_context.recent_messages(gid, 20);
+    let banter_enabled = ctx.cfg.allows_banter_in_group(gid);
+    let banter_block = if banter_enabled {
+        let banter_path = ctx.cfg.banter_prompt_path();
+        Some(crate::core::persona::format_group_banter_block(
+            banter_path.as_deref(),
+        ))
+    } else {
+        None
+    };
+
+    let media_guard = TempMediaDir::new().ok().map(|g| {
+        g.lock_readonly();
+        g
+    });
+    let qqscope_bin = ctx.cfg.qqscope_bin();
+    let guest_allowed_skills = ctx.cfg.guest_allowed_skills();
+    let banter_skill_hint = if banter_enabled
+        && guest_allowed_skills.iter().any(|s| s == "chuanzi-banter")
+    {
+        "\n本轮已开放只读技能（可用 read_file 阅读对应 SKILL.md 指南）：chuanzi-banter"
+    } else {
+        ""
+    };
+    let qqscope_tool_hint = media_guard.as_ref().map(|guard| {
+        format!(
+            "[本轮可用当前群只读/互动工具（仅限当前群，禁止跨会话）：\n命令前缀：{} --scope group:{gid} --media-dir {}\n子命令：react <消息ID> <表情或QQ表情ID> | msg <消息ID> | download <消息ID>{banter_skill_hint}]\n",
+            qqscope_bin.display(),
+            guard.path().display()
+        )
+    });
+
+    let peer_prompt = ctx.cfg.peer_system_prompt(true, Some(gid), 0);
+    let forward_hint = format_group_forward_threshold_hint(ctx.cfg.group_forward_threshold(gid));
+
+    let model_prompt = build_group_unmute_prompt(
+        gid,
+        &group_label,
+        &unmute_ev,
+        operator_label.as_deref(),
+        &recent,
+        banter_enabled,
+        banter_block.as_deref(),
+        peer_prompt.as_deref(),
+        forward_hint.as_deref(),
+        qqscope_tool_hint.as_deref(),
+    );
+
+    let model = ctx.cfg.effective_chat_model("qq", true, Some(gid), 0, false);
+    eprintln!(
+        "[mute] running unmute evaluation in group={gid} (banter={banter_enabled}, reason={:?}, recent={}, model={})",
+        unmute_ev.reason,
+        recent.len(),
+        model.as_deref().unwrap_or("default")
+    );
+
+    let ask_res = ctx
+        .runner
+        .ask(
+            AgentRequest {
+                is_owner: false,
+                shared_group: true,
+                prompt: &model_prompt,
+                conversation_id: None,
+                model: model.as_deref(),
+                last_soul_hash: None,
+                turns_since_soul: 0,
+                last_compaction_step: None,
+                media_dir: media_guard.as_ref().map(|g| g.path()),
+                guest_scope: Some(GuestScope::Group(gid)),
+                repo_ids: &[],
+                progress_file: None,
+                stream_tx: None,
+            },
+            cancel_rx.clone(),
+        )
+        .await;
+
+    match ask_res {
+        Ok(reply) => {
+            if is_cancelled(&cancel_rx)
+                || ctx.group_mutes.is_muted(gid)
+                || ctx.active_turns.has_active_group(gid)
+            {
+                eprintln!(
+                    "[mute] suppressed unmute reply in group={gid}: re-muted or foreground active"
+                );
+                return;
+            }
+            if is_noreply_response(&reply.response) {
+                eprintln!("[mute] model chose [[noreply]] on unmute in group={gid}");
+                return;
+            }
+            let (cot_cleaned, _) = strip_leaked_cot(&reply.response);
+            let cleaned_resp = strip_stray_noreply_lines(&cot_cleaned);
+            if cleaned_resp.is_empty() {
+                return;
+            }
+            let (quote_override, stripped_resp) = extract_quote_override(&cleaned_resp);
+            if stripped_resp.is_empty() {
+                return;
+            }
+            let (quote_target, poke_uid) = match quote_override {
+                QuoteOverride::Msg(mid) => {
+                    let mid64 = i64::from(mid);
+                    if let Some(entry) = recent.iter().find(|e| e.message_id == mid64) {
+                        (Some(mid), Some(entry.sender_id))
+                    } else {
+                        (None, unmute_ev.operator_id.or_else(|| recent.last().map(|e| e.sender_id)))
+                    }
+                }
+                QuoteOverride::Auto | QuoteOverride::None => (
+                    None,
+                    unmute_ev
+                        .operator_id
+                        .or_else(|| recent.last().map(|e| e.sender_id)),
+                ),
+            };
+            let short_bubbles = ctx.cfg.prefers_short_bubbles_in_chat(true, Some(gid), 0);
+            let group_forward_threshold = ctx.cfg.group_forward_threshold(gid);
+            eprintln!(
+                "[mute] dispatching unmute follow-up in group={gid} (quote={quote_target:?}, banter={banter_enabled})"
+            );
+            send_proactive_bubbles_ex(
+                &bot,
+                Some(gid),
+                poke_uid,
+                &stripped_resp,
+                short_bubbles,
+                group_forward_threshold,
+                quote_target,
+                Some(&mut cancel_rx),
+            )
+            .await;
+        }
+        Err(AgentError::Cancelled) => {
+            eprintln!("[mute] unmute evaluation cancelled in group={gid}");
+        }
+        Err(AgentError::Failed(err)) => {
+            eprintln!("[mute] unmute evaluation failed in group={gid}: {err}");
         }
     }
 }
@@ -8115,6 +9043,30 @@ async fn send_proactive_bubbles(
     short_mode: bool,
     group_forward_threshold: Option<usize>,
 ) {
+    send_proactive_bubbles_ex(
+        bot,
+        group_id,
+        target_qq,
+        text,
+        short_mode,
+        group_forward_threshold,
+        None,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_proactive_bubbles_ex(
+    bot: &RuntimeBot,
+    group_id: Option<i64>,
+    target_qq: Option<i64>,
+    text: &str,
+    short_mode: bool,
+    group_forward_threshold: Option<usize>,
+    quote_target: Option<i32>,
+    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+) {
     let bubbles = split_reply_bubbles_with_mode(text, short_mode);
     if bubbles.is_empty() {
         return;
@@ -8152,10 +9104,16 @@ async fn send_proactive_bubbles(
             .flat_map(|(_, msgs, _)| msgs.iter())
             .collect();
         if should_fold_group_reply(&flat_msgs, Some(threshold)) {
+            if cancel_rx.as_ref().is_some_and(|rx| is_cancelled(rx)) {
+                return;
+            }
             let text_chars = visible_text_chars(&flat_msgs);
             if try_send_group_forward_reply(bot, gid, 0, &flat_msgs, threshold, text_chars).await {
                 for (_, _, poke_actions) in &prepared {
                     for &action in poke_actions {
+                        if cancel_rx.as_ref().is_some_and(|rx| is_cancelled(rx)) {
+                            return;
+                        }
                         dispatch_poke_action(bot, action).await;
                     }
                 }
@@ -8164,7 +9122,11 @@ async fn send_proactive_bubbles(
         }
     }
 
+    let mut sent_any = false;
     for (idx, (bubble, msgs, poke_actions)) in prepared.into_iter().enumerate() {
+        if cancel_rx.as_ref().is_some_and(|rx| is_cancelled(rx)) {
+            return;
+        }
         if idx > 0 {
             if let (None, Some(uid)) = (group_id, target_qq) {
                 bot.send_api(
@@ -8172,19 +9134,45 @@ async fn send_proactive_bubbles(
                     serde_json::json!({ "user_id": uid, "event_type": 1 }),
                 );
             }
-            tokio::time::sleep(Duration::from_millis(bubble_pause_ms_with_mode(
-                &bubble, short_mode,
-            )))
-            .await;
+            let pause = Duration::from_millis(bubble_pause_ms_with_mode(&bubble, short_mode));
+            if let Some(rx) = cancel_rx.as_deref_mut() {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(rx) => return,
+                    _ = tokio::time::sleep(pause) => {}
+                }
+                if is_cancelled(rx) {
+                    return;
+                }
+            } else {
+                tokio::time::sleep(pause).await;
+            }
         }
         for msg in msgs {
+            if cancel_rx.as_ref().is_some_and(|rx| is_cancelled(rx)) {
+                return;
+            }
             if let Some(gid) = group_id {
-                bot.send_group_msg(gid, msg);
+                let outgoing = if !sent_any {
+                    if let Some(qid) = quote_target {
+                        prepend_reply_segment(msg, qid)
+                    } else {
+                        msg
+                    }
+                } else {
+                    msg
+                };
+                bot.send_group_msg(gid, outgoing);
+                sent_any = true;
             } else if let Some(uid) = target_qq {
                 bot.send_private_msg(uid, msg);
+                sent_any = true;
             }
         }
         for action in poke_actions {
+            if cancel_rx.as_ref().is_some_and(|rx| is_cancelled(rx)) {
+                return;
+            }
             dispatch_poke_action(bot, action).await;
         }
     }
@@ -8239,6 +9227,11 @@ async fn handle_wakeup_event(
         Vec::new(),
         1,
     );
+    let mut wakeup_cancel_rx = if let Some(gid) = ev.group_id {
+        combine_any_cancel(interrupt_rx, ctx.group_mutes.cancel_receiver(gid))
+    } else {
+        interrupt_rx
+    };
 
     let is_autonomous = ev.source == "madoka-life";
     if !is_autonomous {
@@ -8268,7 +9261,7 @@ async fn handle_wakeup_event(
                 progress_file: None,
                 stream_tx: None,
             },
-            interrupt_rx.clone(),
+            wakeup_cancel_rx.clone(),
         )
         .await;
 
@@ -8290,7 +9283,15 @@ async fn handle_wakeup_event(
                     reply.injected_compaction_step,
                 );
             }
-            if !is_noreply_response(&reply.response) {
+            let muted_in_target_group = ev
+                .group_id
+                .is_some_and(|gid| ctx.group_mutes.is_muted(gid));
+            if muted_in_target_group || is_cancelled(&wakeup_cancel_rx) {
+                eprintln!(
+                    "[wakeup] suppressed reply for {} because target group is muted or cancelled",
+                    ev.chat_key
+                );
+            } else if !is_noreply_response(&reply.response) {
                 let (cot_cleaned, cot_stripped) = strip_leaked_cot(&reply.response);
                 if cot_stripped {
                     eprintln!(
@@ -8310,13 +9311,15 @@ async fn handle_wakeup_event(
                     let group_forward_threshold = ev
                         .group_id
                         .and_then(|gid| ctx.cfg.group_forward_threshold(gid));
-                    send_proactive_bubbles(
+                    send_proactive_bubbles_ex(
                         &bot,
                         ev.group_id,
                         ev.target_qq,
                         &cleaned,
                         short_mode,
                         group_forward_threshold,
+                        None,
+                        Some(&mut wakeup_cancel_rx),
                     )
                     .await;
                 }
@@ -8325,8 +9328,11 @@ async fn handle_wakeup_event(
             let _ = std::fs::rename(&proc_path, archived);
         }
         Err(err) => {
-            if is_autonomous {
-                eprintln!("[wakeup] autonomous event {} skipped/failed: {:?}", ev.id, err);
+            let muted_in_target_group = ev
+                .group_id
+                .is_some_and(|gid| ctx.group_mutes.is_muted(gid));
+            if is_autonomous || muted_in_target_group || is_cancelled(&wakeup_cancel_rx) {
+                eprintln!("[wakeup] event {} skipped/cancelled: {:?}", ev.id, err);
             } else {
                 eprintln!("[wakeup] event {} failed: {:?}", ev.id, err);
                 let fallback = format!(
@@ -8476,6 +9482,7 @@ async fn run_qq_channel(cfg: AppConfig) {
         group_context: GroupContextBuffer::new(),
         loop_guard: GroupLoopGuard::new(),
         proactive: Arc::new(ProactiveReplyTracker::new()),
+        group_mutes: Arc::new(GroupMuteTracker::new()),
     });
     let _ = CTX.set(ctx);
 
@@ -10144,5 +11151,384 @@ mod tests {
         assert!(hint.contains("400"));
         assert!(hint.contains("合并转发"));
         assert!(hint.ends_with('\n'));
+    }
+
+    #[test]
+    fn parse_group_ban_notice_handles_self_whole_group_and_ignores_others() {
+        let self_ban = serde_json::json!({
+            "notice_type": "group_ban",
+            "sub_type": "ban",
+            "group_id": 100001,
+            "operator_id": 200001,
+            "user_id": 300001,
+            "duration": 60,
+            "self_id": 300001
+        });
+        assert_eq!(
+            parse_group_ban_notice("group_ban", &self_ban, 300001),
+            Some(GroupBanNotice {
+                group_id: 100001,
+                self_id: 300001,
+                operator_id: Some(200001),
+                kind: GroupBanKind::SelfBan,
+                is_ban: true,
+                duration_secs: 60,
+            })
+        );
+
+        let self_lift = serde_json::json!({
+            "notice_type": "group_ban",
+            "sub_type": "lift_ban",
+            "group_id": 100001,
+            "operator_id": 200001,
+            "user_id": 300001,
+            "duration": 0,
+            "self_id": 300001
+        });
+        assert_eq!(
+            parse_group_ban_notice("group_ban", &self_lift, 300001),
+            Some(GroupBanNotice {
+                group_id: 100001,
+                self_id: 300001,
+                operator_id: Some(200001),
+                kind: GroupBanKind::SelfBan,
+                is_ban: false,
+                duration_secs: 0,
+            })
+        );
+
+        // SnowLuma maps 0xFFFFFFFF whole-group ban duration to i32::MAX (2147483647) with user_id=0.
+        let whole_ban = serde_json::json!({
+            "notice_type": "group_ban",
+            "sub_type": "ban",
+            "group_id": 100001,
+            "operator_id": 200001,
+            "user_id": 0,
+            "duration": 2147483647,
+            "self_id": 300001
+        });
+        assert_eq!(
+            parse_group_ban_notice("group_ban", &whole_ban, 300001),
+            Some(GroupBanNotice {
+                group_id: 100001,
+                self_id: 300001,
+                operator_id: Some(200001),
+                kind: GroupBanKind::WholeGroupBan,
+                is_ban: true,
+                duration_secs: 2147483647,
+            })
+        );
+
+        let whole_lift = serde_json::json!({
+            "notice_type": "group_ban",
+            "sub_type": "lift_ban",
+            "group_id": 100001,
+            "operator_id": 200001,
+            "user_id": 0,
+            "duration": 0,
+            "self_id": 300001
+        });
+        assert_eq!(
+            parse_group_ban_notice("group_ban", &whole_lift, 300001),
+            Some(GroupBanNotice {
+                group_id: 100001,
+                self_id: 300001,
+                operator_id: Some(200001),
+                kind: GroupBanKind::WholeGroupBan,
+                is_ban: false,
+                duration_secs: 0,
+            })
+        );
+
+        // Finite duration with user_id=0 happens when an unrelated member's UID fails resolution;
+        // must NOT be misclassified as a whole-group ban.
+        let unresolved_other_ban = serde_json::json!({
+            "notice_type": "group_ban",
+            "sub_type": "ban",
+            "group_id": 100001,
+            "operator_id": 200001,
+            "user_id": 0,
+            "duration": 600,
+            "self_id": 300001
+        });
+        assert_eq!(
+            parse_group_ban_notice("group_ban", &unresolved_other_ban, 300001),
+            None
+        );
+
+        // Another member getting banned must be ignored.
+        let other_ban = serde_json::json!({
+            "notice_type": "group_ban",
+            "sub_type": "ban",
+            "group_id": 100001,
+            "operator_id": 200001,
+            "user_id": 200002,
+            "duration": 120,
+            "self_id": 300001
+        });
+        assert_eq!(parse_group_ban_notice("group_ban", &other_ban, 300001), None);
+
+        // Non group_ban notice must be ignored.
+        assert_eq!(parse_group_ban_notice("group_recall", &self_ban, 300001), None);
+    }
+
+    #[test]
+    fn group_mute_tracker_dedups_explicit_lift_and_timer_expiry_and_isolates_channels() {
+        let tracker = GroupMuteTracker::new();
+        let t0 = Instant::now();
+        let old_rx = tracker.cancel_receiver(100001);
+        assert!(!is_cancelled(&old_rx));
+        assert!(!tracker.is_muted(100001));
+
+        // Self-ban broadcasts cancellation immediately to pre-ban subscribers.
+        let (newly_muted, gen1) = tracker.record_ban(
+            100001,
+            GroupBanKind::SelfBan,
+            Some(200001),
+            60,
+            t0,
+        );
+        assert!(newly_muted);
+        assert!(tracker.is_muted(100001));
+        assert!(is_cancelled(&old_rx));
+
+        tracker.attach_interrupted_info(
+            100001,
+            GroupMuteInterruptedInfo {
+                had_active_foreground: true,
+                interrupted_preview: Some("测试被打断的话题".to_string()),
+                interrupted_sender: Some("测试群友(200002)".to_string()),
+                cancelled_queued: 1,
+                cancelled_bursts: 0,
+                cancelled_proactive: false,
+            },
+        );
+
+        // Explicit lift transitions to unmuted and swaps in a fresh non-cancelled channel,
+        // while keeping `old_rx` permanently cancelled.
+        let ev = tracker
+            .record_lift(
+                100001,
+                GroupBanKind::SelfBan,
+                Some(200001),
+                t0 + Duration::from_secs(15),
+            )
+            .expect("should emit unmute event on explicit lift");
+        assert_eq!(ev.reason, UnmuteReason::ExplicitLift);
+        assert_eq!(ev.muted_duration_secs, 15);
+        assert_eq!(ev.requested_duration_secs, 60);
+        assert!(ev.interrupted.as_ref().is_some_and(|i| i.had_active_foreground));
+        assert!(!tracker.is_muted(100001));
+        assert!(is_cancelled(&old_rx));
+        let fresh_rx = tracker.cancel_receiver(100001);
+        assert!(!is_cancelled(&fresh_rx));
+
+        // Stale timer firing later must NOT double-trigger.
+        assert!(
+            tracker
+                .record_self_ban_expired(100001, gen1, t0 + Duration::from_secs(62))
+                .is_none()
+        );
+
+        // Renewed ban invalidates older timer generation; natural expiry triggers once and
+        // suppresses any subsequent duplicate lift_ban.
+        let (_, gen2) = tracker.record_ban(
+            100001,
+            GroupBanKind::SelfBan,
+            Some(200001),
+            60,
+            t0 + Duration::from_secs(70),
+        );
+        let (newly_renewed, gen3) = tracker.record_ban(
+            100001,
+            GroupBanKind::SelfBan,
+            Some(200001),
+            120,
+            t0 + Duration::from_secs(80),
+        );
+        assert!(!newly_renewed);
+        assert!(
+            tracker
+                .record_self_ban_expired(100001, gen2, t0 + Duration::from_secs(132))
+                .is_none()
+        );
+        let exp_ev = tracker
+            .record_self_ban_expired(100001, gen3, t0 + Duration::from_secs(202))
+            .expect("latest timer generation should emit DurationExpired");
+        assert_eq!(exp_ev.reason, UnmuteReason::DurationExpired);
+        assert!(!tracker.is_muted(100001));
+        assert!(
+            tracker
+                .record_lift(
+                    100001,
+                    GroupBanKind::SelfBan,
+                    Some(200001),
+                    t0 + Duration::from_secs(203)
+                )
+                .is_none()
+        );
+
+        // Overlapping self-ban + whole-group ban only recovers when BOTH are cleared.
+        let (_, gen4) = tracker.record_ban(
+            100002,
+            GroupBanKind::SelfBan,
+            Some(200001),
+            60,
+            t0,
+        );
+        let (newly_whole, _) = tracker.record_ban(
+            100002,
+            GroupBanKind::WholeGroupBan,
+            Some(200001),
+            WHOLE_GROUP_BAN_DURATION_SENTINEL,
+            t0 + Duration::from_secs(5),
+        );
+        assert!(!newly_whole);
+        assert!(
+            tracker
+                .record_self_ban_expired(100002, gen4, t0 + Duration::from_secs(62))
+                .is_none()
+        );
+        assert!(tracker.is_muted(100002));
+        let final_ev = tracker
+            .record_lift(
+                100002,
+                GroupBanKind::WholeGroupBan,
+                Some(200001),
+                t0 + Duration::from_secs(90),
+            )
+            .expect("lifting remaining whole-group ban should emit recovery event");
+        assert_eq!(final_ev.kind, GroupBanKind::WholeGroupBan);
+        assert!(!tracker.is_muted(100002));
+    }
+
+    #[test]
+    fn active_turn_registry_abort_group_turns_cancels_even_sending_reply_and_clears_queue() {
+        let reg = Arc::new(ActiveTurnRegistry::new());
+        let (tid1, rx1, _bg1, _g1) = reg.register_foreground(
+            "shared:group:100001",
+            200002,
+            "测试群友(200002)".to_string(),
+            false,
+            None,
+            "被打断的群聊问题".to_string(),
+            "被打断的群聊问题".to_string(),
+            Vec::new(),
+            Vec::new(),
+            1,
+        );
+        reg.set_phase("shared:group:100001", tid1, TurnPhase::SendingReply);
+
+        let (_tid_other, rx_other, _bg_other, _g_other) = reg.register_foreground(
+            "shared:group:100002",
+            200003,
+            "其他群友(200003)".to_string(),
+            false,
+            None,
+            "别的群的任务".to_string(),
+            "别的群的任务".to_string(),
+            Vec::new(),
+            Vec::new(),
+            1,
+        );
+
+        let (_q_tx, q_rx) = watch::channel(false);
+        reg.enqueue_or_coalesce_queued(
+            "shared:group:100001",
+            PendingQueuedBatch {
+                sender_id: 200002,
+                full_access: false,
+                event: None,
+                prompt: "排队消息".to_string(),
+                is_media_placeholder: false,
+                quoted_chain: Vec::new(),
+                incoming_img_ids: Vec::new(),
+                merged_count: 1,
+                recall_key: RecallKey {
+                    scope: RecallScope::Group(100001),
+                    message_id: 1,
+                },
+                extra_context: None,
+                cancel_rxs: vec![q_rx],
+                recall_guards: Vec::new(),
+            },
+        );
+        assert!(reg.has_queued("shared:group:100001"));
+
+        let summary = reg.abort_group_turns(100001);
+        assert!(summary.had_active_foreground);
+        assert_eq!(
+            summary.interrupted_preview.as_deref(),
+            Some("被打断的群聊问题")
+        );
+        assert_eq!(summary.cancelled_queued, 1);
+        assert!(is_cancelled(&rx1));
+        assert!(!reg.has_queued("shared:group:100001"));
+        // Unrelated group must stay untouched.
+        assert!(!is_cancelled(&rx_other));
+    }
+
+    #[test]
+    fn build_group_unmute_prompt_distinguishes_banter_and_normal_modes() {
+        let ev = GroupUnmuteEvent {
+            group_id: 100001,
+            kind: GroupBanKind::SelfBan,
+            reason: UnmuteReason::ExplicitLift,
+            operator_id: Some(200001),
+            muted_duration_secs: 75,
+            requested_duration_secs: 300,
+            interrupted: Some(GroupMuteInterruptedInfo {
+                had_active_foreground: true,
+                interrupted_preview: Some("刚才聊到一半的话题".to_string()),
+                interrupted_sender: Some("测试群友(200002)".to_string()),
+                cancelled_queued: 0,
+                cancelled_bursts: 0,
+                cancelled_proactive: false,
+            }),
+        };
+        let recent = vec![GroupContextEntry {
+            seq: 1,
+            message_id: 9001,
+            time_secs: 1_700_000_000,
+            sender_id: 200001,
+            sender_name: "管理员".to_string(),
+            reply_hint: None,
+            text: "先给你禁言一分钟冷静下".to_string(),
+            triggered_by_chat_key: None,
+        }];
+
+        let banter_prompt = build_group_unmute_prompt(
+            100001,
+            "测试群(100001)",
+            &ev,
+            Some("管理员(200001)"),
+            &recent,
+            true,
+            Some("[串子模式]\n"),
+            None,
+            None,
+            None,
+        );
+        assert!(banter_prompt.contains("串子模式"));
+        assert!(banter_prompt.contains("唉大手，唉捂嘴，唉急了"));
+        assert!(banter_prompt.contains("刚才聊到一半的话题"));
+        assert!(banter_prompt.contains("1分钟15秒"));
+        assert!(banter_prompt.contains("[[noreply]]"));
+
+        let normal_prompt = build_group_unmute_prompt(
+            100001,
+            "测试群(100001)",
+            &ev,
+            Some("管理员(200001)"),
+            &recent,
+            false,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(!normal_prompt.contains("唉大手"));
+        assert!(normal_prompt.contains("续上被打断的话题"));
+        assert!(normal_prompt.contains("[[noreply]]"));
     }
 }
