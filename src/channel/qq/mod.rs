@@ -4596,6 +4596,79 @@ fn apply_typing_signal_to_deadline(
     }
 }
 
+fn is_gray_tip_notice(notice_type: &str, json: &Value) -> bool {
+    if notice_type == "gray_tip" {
+        return true;
+    }
+    if notice_type != "notify" {
+        return false;
+    }
+    let sub_type = json
+        .get("sub_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if sub_type == "input_status" {
+        return false;
+    }
+    if matches!(
+        sub_type,
+        "poke" | "title" | "honor" | "lucky_king" | "gray_tip"
+    ) {
+        return true;
+    }
+    json.get("raw_info")
+        .and_then(|v| v.as_array())
+        .map(|arr| !arr.is_empty())
+        .unwrap_or(false)
+}
+
+async fn record_gray_tip_notice_async(payload_json: String) {
+    use tokio::io::AsyncWriteExt;
+
+    let mut cmd = tokio::process::Command::new(qqcli_bin_path());
+    cmd.arg("record-notice")
+        .arg("--stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[notice] failed to spawn qqcli record-notice: {e}");
+            return;
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(payload_json.as_bytes()).await {
+            eprintln!("[notice] failed writing gray_tip payload to qqcli stdin: {e}");
+            return;
+        }
+        let _ = stdin.shutdown().await;
+    }
+
+    match tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await {
+        Ok(Ok(out)) if out.status.success() => {}
+        Ok(Ok(out)) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            eprintln!(
+                "[notice] qqcli record-notice exited {}: {}",
+                out.status,
+                err.trim()
+            );
+        }
+        Ok(Err(e)) => {
+            eprintln!("[notice] qqcli record-notice wait error: {e}");
+        }
+        Err(_) => {
+            eprintln!("[notice] qqcli record-notice timed out after 5s");
+        }
+    }
+}
+
 fn handle_notice(ctx: Arc<AppCtx>, event: Arc<NoticeEvent>) {
     if let Some(key) = parse_recall_notice_fields(&event.notice_type, &event.original_json) {
         if let RecallScope::Group(gid) = key.scope {
@@ -4641,6 +4714,31 @@ fn handle_notice(ctx: Arc<AppCtx>, event: Arc<NoticeEvent>) {
                     key.chat_key, status.event_type
                 );
             }
+        }
+        return;
+    }
+
+    if is_gray_tip_notice(&event.notice_type, &event.original_json) {
+        let sub_type = event
+            .original_json
+            .get("sub_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let group_id = json_i64(event.original_json.get("group_id")).unwrap_or(0);
+        let user_id = json_i64(event.original_json.get("user_id")).unwrap_or(0);
+        let target_id = json_i64(event.original_json.get("target_id")).unwrap_or(0);
+        let has_raw_info = event
+            .original_json
+            .get("raw_info")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        eprintln!(
+            "[notice] gray_tip type={} sub_type={} group={} user={} target={} has_raw_info={}",
+            event.notice_type, sub_type, group_id, user_id, target_id, has_raw_info
+        );
+        if let Ok(payload_json) = serde_json::to_string(&event.original_json) {
+            tokio::spawn(record_gray_tip_notice_async(payload_json));
         }
     }
 }
@@ -9218,6 +9316,72 @@ mod tests {
             apply_typing_signal_to_deadline(t_now, t0, extended, 0, 5500, 20000, true)
                 .expect("stop typing on media-only burst should keep gentler 2500ms floor");
         assert_eq!(tightened_media, t_now + Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn detects_gray_tip_notices_for_cache_recording() {
+        let group_poke = serde_json::json!({
+            "notice_type": "notify",
+            "sub_type": "poke",
+            "group_id": 900001i64,
+            "user_id": 100001i64,
+            "target_id": 100002i64,
+            "raw_info": [{"type": "qq", "uid": "100001"}, {"type": "nor", "txt": "拍了拍"}]
+        });
+        assert!(is_gray_tip_notice("notify", &group_poke));
+
+        let private_poke = serde_json::json!({
+            "notice_type": "notify",
+            "sub_type": "poke",
+            "user_id": 200001i64,
+            "target_id": 100001i64
+        });
+        assert!(is_gray_tip_notice("notify", &private_poke));
+
+        let title_notice = serde_json::json!({
+            "notice_type": "notify",
+            "sub_type": "title",
+            "group_id": 900001i64,
+            "user_id": 100002i64,
+            "title": "摸鱼达人"
+        });
+        assert!(is_gray_tip_notice("notify", &title_notice));
+
+        let raw_info_custom = serde_json::json!({
+            "notice_type": "notify",
+            "sub_type": "custom_tip",
+            "group_id": 900001i64,
+            "raw_info": [{"type": "nor", "txt": "自定义灰字"}]
+        });
+        assert!(is_gray_tip_notice("notify", &raw_info_custom));
+
+        let direct_gray_tip = serde_json::json!({
+            "notice_type": "gray_tip",
+            "group_id": 900001i64,
+            "raw_info": [{"type": "nor", "txt": "撤回了一条消息"}]
+        });
+        assert!(is_gray_tip_notice("gray_tip", &direct_gray_tip));
+
+        let input_status = serde_json::json!({
+            "notice_type": "notify",
+            "sub_type": "input_status",
+            "user_id": 200001i64,
+            "event_type": 1
+        });
+        assert!(!is_gray_tip_notice("notify", &input_status));
+
+        let recall = serde_json::json!({
+            "notice_type": "group_recall",
+            "group_id": 900001i64,
+            "message_id": 12345i64
+        });
+        assert!(!is_gray_tip_notice("group_recall", &recall));
+
+        let empty_notify = serde_json::json!({
+            "notice_type": "notify",
+            "sub_type": "unknown"
+        });
+        assert!(!is_gray_tip_notice("notify", &empty_notify));
     }
 
     #[test]

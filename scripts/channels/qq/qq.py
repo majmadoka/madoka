@@ -7,6 +7,7 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
+import hashlib
 import ipaddress
 import json
 import os
@@ -63,6 +64,12 @@ MAX_FORWARD_MEDIA_NODES = 80
 DEFAULT_MAX_VIDEO_BYTES = 50 * 1024 * 1024
 DEFAULT_MAX_VIDEO_AUDIO_SECS = 600
 DEFAULT_MAX_VIDEO_AUDIO_BYTES = 20 * 1024 * 1024
+# Synthetic message_id threshold for cached gray-tip/notice records (far below 32-bit OneBot IDs).
+GRAY_TIP_ID_THRESHOLD = -10_000_000_000
+
+
+def is_synthetic_gray_tip_id(message_id: int) -> bool:
+    return int(message_id) <= GRAY_TIP_ID_THRESHOLD
 TOKEN_PATTERN = re.compile(
     r"\[at:(\d+|all)\]|\[CQ:at,qq=(\d+|all)\]|\[sticker:([a-zA-Z0-9_-]{1,48})\]"
 )
@@ -956,12 +963,12 @@ def _fetch_history_page(
 
 def _db_extrema(conn: sqlite3.Connection, chat_type: str, chat_id: int) -> Tuple[Optional[sqlite3.Row], Optional[sqlite3.Row]]:
     newest = conn.execute(
-        "SELECT message_id, msg_time FROM messages WHERE chat_type=? AND chat_id=? ORDER BY msg_time DESC, order_hint DESC, message_id DESC LIMIT 1",
-        (chat_type, chat_id),
+        "SELECT message_id, msg_time FROM messages WHERE chat_type=? AND chat_id=? AND message_id > ? ORDER BY msg_time DESC, order_hint DESC, message_id DESC LIMIT 1",
+        (chat_type, chat_id, GRAY_TIP_ID_THRESHOLD),
     ).fetchone()
     oldest = conn.execute(
-        "SELECT message_id, msg_time FROM messages WHERE chat_type=? AND chat_id=? ORDER BY msg_time ASC, order_hint ASC, message_id ASC LIMIT 1",
-        (chat_type, chat_id),
+        "SELECT message_id, msg_time FROM messages WHERE chat_type=? AND chat_id=? AND message_id > ? ORDER BY msg_time ASC, order_hint ASC, message_id ASC LIMIT 1",
+        (chat_type, chat_id, GRAY_TIP_ID_THRESHOLD),
     ).fetchone()
     return oldest, newest
 
@@ -1399,6 +1406,8 @@ def format_message_line(
         text = str(row["text_content"] or "")
     text_single = text.replace("\r\n", "\n").replace("\n", " ↵ ")
     prefix = f"[{row['chat_type']}:{row['chat_id']}] " if show_chat else ""
+    if is_synthetic_gray_tip_id(int(row["message_id"])):
+        return f"{prefix}[{tstr}] [灰字]: {text_single}"
     return f"{prefix}[{tstr}] {row['sender_name']}({row['sender_id']}) #{row['message_id']}: {text_single}"
 
 
@@ -2016,7 +2025,7 @@ def cmd_search(args: argparse.Namespace) -> None:
 def cmd_msg(args: argparse.Namespace) -> None:
     conn = open_cache_db()
     try:
-        if args.no_refresh:
+        if args.no_refresh or is_synthetic_gray_tip_id(args.message_id):
             row = conn.execute("SELECT raw_json FROM messages WHERE message_id=? LIMIT 1", (args.message_id,)).fetchone()
             if not row:
                 sys.stderr.write(f"本地缓存未找到消息 #{args.message_id}\n")
@@ -3453,6 +3462,291 @@ def cmd_approve_friend(args: argparse.Namespace) -> None:
     print(json.dumps(res, ensure_ascii=False))
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _lookup_cached_qq_label(
+    conn: Optional[sqlite3.Connection],
+    chat_type: str,
+    chat_id: int,
+    qq_id: int,
+) -> str:
+    if qq_id <= 0:
+        return ""
+    if conn is not None:
+        row = conn.execute(
+            """
+            SELECT sender_name FROM messages
+            WHERE chat_type=? AND chat_id=? AND sender_id=? AND message_id > ? AND sender_name != ''
+            ORDER BY msg_time DESC LIMIT 1
+            """,
+            (chat_type, chat_id, qq_id, GRAY_TIP_ID_THRESHOLD),
+        ).fetchone()
+        if row:
+            name = str(row["sender_name"] or "").strip()
+            if name and name != str(qq_id):
+                return f"{name}({qq_id})"
+    return str(qq_id)
+
+
+def _render_raw_info_gray_tip(
+    raw_info: Any,
+    conn: Optional[sqlite3.Connection],
+    chat_type: str,
+    chat_id: int,
+    qq_fallbacks: Sequence[int],
+) -> Tuple[str, bool]:
+    """Render OneBot/NapCat/SnowLuma raw_info array into readable gray-tip text.
+
+    Returns (rendered_text, has_text_segment).
+    """
+    if not isinstance(raw_info, list) or not raw_info:
+        return "", False
+    parts: List[str] = []
+    has_text_seg = False
+    qq_idx = 0
+    for item in raw_info:
+        if not isinstance(item, dict):
+            continue
+        itype = str(item.get("type") or "").strip().lower()
+        if itype == "qq":
+            nm = str(item.get("nm") or "").strip()
+            uin = _safe_int(item.get("uin") or item.get("qq"))
+            if uin <= 0 and qq_idx < len(qq_fallbacks):
+                uin = _safe_int(qq_fallbacks[qq_idx])
+            qq_idx += 1
+            if nm:
+                parts.append(f"{nm}({uin})" if uin > 0 and nm != str(uin) else nm)
+            elif uin > 0:
+                parts.append(_lookup_cached_qq_label(conn, chat_type, chat_id, uin))
+        elif itype == "nor" or "txt" in item:
+            txt = str(item.get("txt") or "")
+            if txt.strip():
+                has_text_seg = True
+            parts.append(txt)
+        elif itype in ("text", "url") and "text" in item:
+            txt = str(item.get("text") or "")
+            if txt.strip():
+                has_text_seg = True
+            parts.append(txt)
+    joined = re.sub(r"[ \t]+", " ", "".join(parts)).strip()
+    return joined, has_text_seg
+
+
+def parse_gray_tip_notice(
+    event: Dict[str, Any],
+    conn: Optional[sqlite3.Connection] = None,
+) -> Optional[Dict[str, Any]]:
+    """Parse a OneBot/SnowLuma/NapCat gray-tip notice event into a cacheable record."""
+    if not isinstance(event, dict):
+        return None
+    notice_type = str(event.get("notice_type") or "").strip().lower()
+    sub_type = str(event.get("sub_type") or "").strip().lower()
+    if notice_type != "notify" and notice_type != "gray_tip":
+        return None
+    if sub_type == "input_status":
+        return None
+    supported_sub_types = {"poke", "title", "honor", "lucky_king", "gray_tip"}
+    has_raw_info = isinstance(event.get("raw_info"), list) and len(event.get("raw_info") or []) > 0
+    if notice_type == "notify" and sub_type not in supported_sub_types and not has_raw_info:
+        return None
+
+    self_id = _safe_int(event.get("self_id"))
+    group_id = _safe_int(event.get("group_id"))
+    user_id = _safe_int(event.get("user_id"))
+    sender_id = _safe_int(event.get("sender_id"))
+    target_id = _safe_int(event.get("target_id"))
+
+    if group_id > 0:
+        chat_type = "group"
+        chat_id = group_id
+        actor_id = user_id or sender_id
+    else:
+        chat_type = "private"
+        actor_id = sender_id or user_id
+        peer_candidates = [user_id, sender_id, target_id]
+        chat_id = next((c for c in peer_candidates if c > 0 and c != self_id), 0)
+        if chat_id <= 0:
+            chat_id = next((c for c in peer_candidates if c > 0), 0)
+        if chat_id <= 0:
+            return None
+
+    msg_time = _safe_int(event.get("time")) or int(time.time())
+    qq_fallbacks = [actor_id, target_id] if actor_id > 0 or target_id > 0 else []
+    text_content = ""
+
+    raw_text, has_text_seg = _render_raw_info_gray_tip(
+        event.get("raw_info"), conn, chat_type, chat_id, qq_fallbacks
+    )
+    if raw_text and has_text_seg:
+        text_content = raw_text
+    elif sub_type == "poke":
+        actor_lbl = _lookup_cached_qq_label(conn, chat_type, chat_id, actor_id) or "有人"
+        target_lbl = _lookup_cached_qq_label(conn, chat_type, chat_id, target_id) or "某人"
+        action = str(event.get("action") or "").strip() or "戳了戳"
+        suffix = str(event.get("suffix") or "").strip()
+        if suffix:
+            sep = "" if suffix[0] in ("的", "，", ",", "。", ".", "！", "!", "？", "?", "、", "：", ":") else " "
+            text_content = f"{actor_lbl} {action} {target_lbl}{sep}{suffix}"
+        else:
+            text_content = f"{actor_lbl} {action} {target_lbl}"
+    elif sub_type == "title":
+        uid = user_id or target_id
+        who = _lookup_cached_qq_label(conn, chat_type, chat_id, uid) or "成员"
+        title = str(event.get("title") or "").strip()
+        text_content = f"{who} 获得群头衔「{title}」" if title else f"{who} 的群头衔已变更"
+    elif sub_type == "honor":
+        uid = user_id or target_id
+        who = _lookup_cached_qq_label(conn, chat_type, chat_id, uid) or "成员"
+        honor_map = {"talkative": "龙王", "performer": "群聊之火", "emotion": "快乐源泉"}
+        honor = str(event.get("honor_type") or "").strip()
+        honor_zh = honor_map.get(honor, honor or "群荣誉")
+        text_content = f"{who} 获得群荣誉「{honor_zh}」"
+    elif sub_type == "lucky_king":
+        uid = target_id or user_id
+        who = _lookup_cached_qq_label(conn, chat_type, chat_id, uid) or "成员"
+        text_content = f"{who} 成为红包运气王"
+    else:
+        for key in ("text", "content", "raw_message"):
+            v = str(event.get(key) or "").strip()
+            if v:
+                text_content = v
+                break
+
+    text_content = text_content.strip()
+    if not text_content:
+        return None
+
+    canonical = json.dumps(
+        {
+            "chat_type": chat_type,
+            "chat_id": chat_id,
+            "notice_type": notice_type,
+            "sub_type": sub_type,
+            "time": msg_time,
+            "actor_id": actor_id,
+            "target_id": target_id,
+            "text": text_content,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    sub_hash = int.from_bytes(hashlib.sha1(canonical.encode("utf-8")).digest()[:4], "big") % 1_000_000
+    synthetic_id = -(msg_time * 1_000_000 + sub_hash)
+
+    return {
+        "chat_type": chat_type,
+        "chat_id": chat_id,
+        "message_id": synthetic_id,
+        "msg_time": msg_time,
+        "sender_id": actor_id,
+        "sender_name": "[灰字]",
+        "text_content": text_content,
+        "raw_obj": {
+            "post_type": "notice",
+            "synthetic_gray_tip": True,
+            "notice_type": notice_type,
+            "sub_type": sub_type,
+            "time": msg_time,
+            "message_id": synthetic_id,
+            "user_id": actor_id,
+            "target_id": target_id,
+            "sender": {"user_id": actor_id, "nickname": "[灰字]"},
+            "message": [{"type": "text", "data": {"text": text_content}}],
+            "raw_message": text_content,
+            "raw_event": event,
+        },
+    }
+
+
+def record_gray_tip_notice(
+    conn: sqlite3.Connection,
+    event: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    rec = parse_gray_tip_notice(event, conn=conn)
+    if rec is None:
+        return None
+    now = int(time.time())
+    chat_type = rec["chat_type"]
+    chat_id = rec["chat_id"]
+    mid = rec["message_id"]
+    mtime = rec["msg_time"]
+    sender_id = rec["sender_id"]
+    sender_name = rec["sender_name"]
+    text_content = rec["text_content"]
+    raw_json = json.dumps(rec["raw_obj"], ensure_ascii=False)
+
+    existing = conn.execute(
+        "SELECT rowid, sender_name, text_content FROM messages WHERE chat_type=? AND chat_id=? AND message_id=?",
+        (chat_type, chat_id, mid),
+    ).fetchone()
+    if existing is not None:
+        return rec
+
+    row_max = conn.execute(
+        "SELECT MAX(order_hint) AS m FROM messages WHERE chat_type=? AND chat_id=? AND msg_time=?",
+        (chat_type, chat_id, mtime),
+    ).fetchone()
+    order_hint = (int(row_max["m"]) + 1) if (row_max and row_max["m"] is not None) else 0
+
+    cur = conn.execute(
+        """
+        INSERT INTO messages (
+            chat_type, chat_id, message_id, message_seq, msg_time,
+            order_hint, sender_id, sender_name, text_content,
+            has_media, raw_json, cached_at
+        ) VALUES (?, ?, ?, -1, ?, ?, ?, ?, ?, 0, ?, ?)
+        """,
+        (
+            chat_type,
+            chat_id,
+            mid,
+            mtime,
+            order_hint,
+            sender_id,
+            sender_name,
+            text_content,
+            raw_json,
+            now,
+        ),
+    )
+    conn.execute(
+        """
+        INSERT INTO messages_fts (rowid, chat_type, chat_id, message_id, sender_name, text_content)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (cur.lastrowid, chat_type, chat_id, mid, sender_name, text_content),
+    )
+    conn.commit()
+    return rec
+
+
+def cmd_record_notice(args: argparse.Namespace) -> None:
+    raw = sys.stdin.read() if args.stdin else (args.payload or "")
+    raw = raw.strip()
+    if not raw:
+        return
+    try:
+        event = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"无效的 notice JSON: {e}") from e
+    conn = open_cache_db()
+    try:
+        rec = record_gray_tip_notice(conn, event)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps({"recorded": rec is not None, "record": rec}, ensure_ascii=False))
+    elif rec is not None:
+        print(f"已记录灰字 [{rec['chat_type']}:{rec['chat_id']}] {rec['text_content']}")
+
+
 def cmd_approve_group(args: argparse.Namespace) -> None:
     res = call_onebot(
         "/set_group_add_request",
@@ -3669,6 +3963,12 @@ def build_parser() -> argparse.ArgumentParser:
     pag.add_argument("--reject", action="store_true")
     pag.add_argument("--reason", default="")
     pag.set_defaults(func=cmd_approve_group)
+
+    prn = sub.add_parser("record-notice", help="Record a real-time OneBot gray-tip/poke notice into local cache")
+    prn.add_argument("payload", nargs="?", help="Raw OneBot notice JSON string")
+    prn.add_argument("--stdin", action="store_true", help="Read raw OneBot notice JSON from stdin")
+    prn.add_argument("--json", action="store_true")
+    prn.set_defaults(func=cmd_record_notice)
 
     return p
 

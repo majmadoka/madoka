@@ -1313,6 +1313,115 @@ class TestQQCli(unittest.TestCase):
         with self.assertRaises(ValueError):
             qq.cmd_avatar(args_both)
 
+    def test_record_gray_tip_notice_and_pagination_safety(self):
+        import io
+        import json
+
+        # Seed normal messages first so cached sender labels and sync_state exist.
+        seed_msgs = [
+            make_group_msg(1, 1700000100, "早安", sender_id=100001, nickname="Alice"),
+            make_group_msg(2, 1700000105, "猜猜我的拍一拍", sender_id=100002, nickname="Bob"),
+        ]
+        qq.upsert_messages(self.conn, "group", 9999, seed_msgs)
+
+        # 1) Group poke with raw_info (SnowLuma / NapCat style)
+        poke_event = {
+            "post_type": "notice",
+            "notice_type": "notify",
+            "sub_type": "poke",
+            "time": 1700000110,
+            "self_id": 100001,
+            "group_id": 9999,
+            "user_id": 100001,
+            "target_id": 100002,
+            "raw_info": [
+                {"type": "qq", "uid": "100001"},
+                {"type": "nor", "txt": "拍了拍"},
+                {"type": "qq", "uid": "100002"},
+                {"type": "nor", "txt": "的ZOOT，-18w"},
+            ],
+        }
+        res1 = qq.record_gray_tip_notice(self.conn, poke_event)
+        self.assertIsNotNone(res1)
+        self.assertEqual(res1["chat_type"], "group")
+        self.assertEqual(res1["chat_id"], 9999)
+        self.assertTrue(qq.is_synthetic_gray_tip_id(res1["message_id"]))
+        self.assertEqual(res1["text_content"], "Alice(100001)拍了拍Bob(100002)的ZOOT，-18w")
+
+        # 2) Recording the exact same event again is idempotent (no duplicate row)
+        res_dup = qq.record_gray_tip_notice(self.conn, poke_event)
+        self.assertIsNotNone(res_dup)
+        self.assertEqual(res_dup["message_id"], res1["message_id"])
+        cnt = self.conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE chat_type='group' AND chat_id=9999 AND message_id=?",
+            (res1["message_id"],),
+        ).fetchone()[0]
+        self.assertEqual(cnt, 1)
+
+        # 3) _db_extrema ignores synthetic gray-tip IDs so OneBot pagination cursors stay real
+        oldest_row, newest_row = qq._db_extrema(self.conn, "group", 9999)
+        self.assertEqual(oldest_row["message_id"], 100001)
+        self.assertEqual(newest_row["message_id"], 100002)
+
+        # 4) query_cached_history includes the gray tip in chronological order and formats cleanly
+        rows, _ = qq.query_cached_history(self.conn, "group", 9999, limit=10)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[-1]["message_id"], res1["message_id"])
+        line = qq.format_message_line(rows[-1], self.conn)
+        self.assertIn("[灰字]: Alice(100001)拍了拍Bob(100002)的ZOOT，-18w", line)
+
+        # 5) FTS5 search finds gray-tip content
+        hits = qq.search_cached_messages(self.conn, "ZOOT", chat_type="group", chat_id=9999, limit=5)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["message_id"], res1["message_id"])
+
+        # 6) Private poke resolves peer != self_id and supports action/suffix fallback
+        priv_poke = {
+            "post_type": "notice",
+            "notice_type": "notify",
+            "sub_type": "poke",
+            "time": 1700000120,
+            "self_id": 100001,
+            "user_id": 100001,
+            "target_id": 200001,
+            "action": "戳了戳",
+            "suffix": "的脑袋",
+        }
+        res_priv = qq.record_gray_tip_notice(self.conn, priv_poke)
+        self.assertIsNotNone(res_priv)
+        self.assertEqual(res_priv["chat_type"], "private")
+        self.assertEqual(res_priv["chat_id"], 200001)
+        self.assertIn("戳了戳", res_priv["text_content"])
+        self.assertIn("的脑袋", res_priv["text_content"])
+
+        # 7) Non-gray-tip notice (input_status) is ignored
+        res_skip = qq.record_gray_tip_notice(
+            self.conn,
+            {"notice_type": "notify", "sub_type": "input_status", "user_id": 200001},
+        )
+        self.assertIsNone(res_skip)
+
+        # 8) CLI subcommand record-notice --stdin works end-to-end
+        parser = qq.build_parser()
+        cli_event = {
+            "notice_type": "notify",
+            "sub_type": "title",
+            "time": 1700000130,
+            "group_id": 9999,
+            "user_id": 100002,
+            "title": "群主钦点",
+        }
+        args = parser.parse_args(["record-notice", "--stdin", "--json"])
+        out_buf = io.StringIO()
+        orig_open = qq.open_cache_db
+        with patch.object(qq, "open_cache_db", side_effect=lambda: orig_open(self.db_path)), \
+             patch("sys.stdin", io.StringIO(json.dumps(cli_event))), \
+             patch("sys.stdout", out_buf):
+            qq.cmd_record_notice(args)
+        cli_got = json.loads(out_buf.getvalue())
+        self.assertTrue(cli_got["recorded"])
+        self.assertIn("群主钦点", cli_got["record"]["text_content"])
+
 
 if __name__ == "__main__":
     unittest.main()
