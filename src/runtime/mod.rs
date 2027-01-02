@@ -36,6 +36,14 @@ pub enum RuntimeBackend {
 }
 
 impl RuntimeBackend {
+    /// Whether this runtime can run local tools, subject to the caller's permissions.
+    pub fn supports_local_tools(self) -> bool {
+        match self {
+            Self::AgyAcp | Self::CodexAppServer | Self::ClaudeAcp => true,
+            Self::OpenAiApi | Self::ClaudeApi => false,
+        }
+    }
+
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "agy" | "agy_acp" | "antigravity" => Ok(Self::AgyAcp),
