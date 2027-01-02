@@ -1926,18 +1926,26 @@ struct DownloadedMedia {
     kind: DownloadedMediaKind,
 }
 
-fn format_downloaded_media_entry(is_quoted: bool, item: &DownloadedMedia) -> String {
+fn format_downloaded_media_entry(is_quoted: bool, item: &DownloadedMedia, local_tools: bool) -> String {
     let scope = if is_quoted { "引用" } else { "当前消息" };
+    let (path_suffix, listen, view_scan, view_pdf) = match &item.path {
+        Some(path) if local_tools => (
+            format!(" {}", path.display()),
+            "，请调用read_file直接收听",
+            "，建议直接read_file查看",
+            "，看图表/排版可直接read_file",
+        ),
+        _ => (String::new(), "", "", ""),
+    };
     match (&item.kind, &item.path) {
-        (DownloadedMediaKind::VoiceRecord { format, duration_secs, transcript }, Some(path)) => {
+        (DownloadedMediaKind::VoiceRecord { format, duration_secs, transcript }, Some(_)) => {
             let dur = duration_secs
                 .map(format_audio_duration)
                 .filter(|s| !s.is_empty())
                 .map(|s| format!("，时长约{s}"))
                 .unwrap_or_default();
             let mut line = format!(
-                "- [{scope}语音({format}{dur}，已通过隔离沙箱校验，请调用read_file直接收听)] {}\n",
-                path.display()
+                "- [{scope}语音({format}{dur}，已通过隔离沙箱校验{listen})]{path_suffix}\n"
             );
             if let Some(text) = transcript {
                 line.push_str(&format!("  QQ官方语音转文字参考: {text}\n"));
@@ -1949,7 +1957,7 @@ fn format_downloaded_media_entry(is_quoted: bool, item: &DownloadedMedia) -> Str
                 "- [{scope}语音转文字（原音频转码未成功，以下为QQ官方语音转文字参考）] {transcript}\n"
             )
         }
-        (kind, Some(path)) => {
+        (kind, Some(_)) => {
             let label = match kind {
                 DownloadedMediaKind::AnimatedImage { sampled, total }
                     if *sampled > 0 && *total > 0 =>
@@ -1975,7 +1983,7 @@ fn format_downloaded_media_entry(is_quoted: bool, item: &DownloadedMedia) -> Str
                         .filter(|s| !s.is_empty())
                         .map(|s| format!("，时长约{s}"))
                         .unwrap_or_default();
-                    format!("{scope}视频音轨({format}{dur}，已通过隔离沙箱校验，请调用read_file直接收听)")
+                    format!("{scope}视频音轨({format}{dur}，已通过隔离沙箱校验{listen})")
                 }
                 DownloadedMediaKind::SandboxedDoc {
                     file_name,
@@ -1993,9 +2001,9 @@ fn format_downloaded_media_entry(is_quoted: bool, item: &DownloadedMedia) -> Str
                 } => {
                     let pinfo = pages.map(|p| format!("共{p}页，")).unwrap_or_default();
                     if *likely_scanned {
-                        format!("{scope}PDF「{file_name}」({pinfo}疑似扫描件，建议直接read_file查看)")
+                        format!("{scope}PDF「{file_name}」({pinfo}疑似扫描件{view_scan})")
                     } else {
-                        format!("{scope}PDF「{file_name}」({pinfo}安全校验原PDF，看图表/排版可直接read_file)")
+                        format!("{scope}PDF「{file_name}」({pinfo}安全校验原PDF{view_pdf})")
                     }
                 }
                 DownloadedMediaKind::SandboxedImage { file_name } => {
@@ -2011,14 +2019,14 @@ fn format_downloaded_media_entry(is_quoted: bool, item: &DownloadedMedia) -> Str
                         .filter(|s| !s.is_empty())
                         .map(|s| format!("，时长约{s}"))
                         .unwrap_or_default();
-                    format!("{scope}音频「{file_name}」({format}{dur}，已通过隔离沙箱校验，请调用read_file直接收听)")
+                    format!("{scope}音频「{file_name}」({format}{dur}，已通过隔离沙箱校验{listen})")
                 }
                 DownloadedMediaKind::Image => format!("{scope}图片"),
                 DownloadedMediaKind::VoiceRecord { .. } | DownloadedMediaKind::VoiceTranscriptOnly { .. } => {
                     unreachable!()
                 }
             };
-            format!("- [{label}] {}\n", path.display())
+            format!("- [{label}]{path_suffix}\n")
         }
         _ => String::new(),
     }
@@ -7452,6 +7460,14 @@ enum ExecutionMode {
     },
 }
 
+fn append_group_admin_hint(prompt: &mut String, runner: &dyn AgentRuntime) {
+    prompt.push_str("[本轮为管理员在群共享会话中唤起：");
+    if runner.backend_kind().supports_local_tools() {
+        prompt.push_str("已放开完整工具权限；(1)若涉及其他群/私聊上下文或身边人近况，请主动用 qqcli history/search 与 life.py recall 获取全部相关上下文，别靠旧印象猜；(2)若本轮出现重要新事实、状态变化或约定，顺手调用 life.py remember 或更新 ~/.madoka/life/memory/ 对应 L2 文件保持跨会话连续性；(3)");
+    }
+    prompt.push_str("本会话由全群共享，严禁在群内输出密码、密钥、钱包或私聊隐私]\n");
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_ask_core(
     ctx: Arc<AppCtx>,
@@ -7848,23 +7864,32 @@ async fn run_ask_core(
             model_prompt.push_str(&format!("[{prefix}{id_tag} | 原发送者: {who}]: {}\n", q.text));
         }
     }
+    let local_tools = ctx.runner.backend_kind().supports_local_tools();
     if !attached_media.is_empty() {
         let has_local_files = attached_media.iter().any(|(_, m)| m.path.is_some());
         if has_local_files {
+            let hint = |text| if local_tools { text } else { "" };
             if voice_mode == PeerVoiceMode::NativeOnly
                 && attached_media
                     .iter()
                     .all(|(_, m)| matches!(m.kind, DownloadedMediaKind::VoiceRecord { .. }))
             {
-                model_prompt.push_str("[已附带本轮/引用消息中的QQ语音原生音频（已开启直通模式，跳过转文字等待，经隔离沙箱校验，对话结束后所有临时文件自动清理），请先调用 read_file 直接收听内容后再回答]\n");
+                model_prompt.push_str(&format!(
+                    "[已附带本轮/引用消息中的QQ语音原生音频（已开启直通模式，跳过转文字等待，经隔离沙箱校验，对话结束后所有临时文件自动清理）{}]\n",
+                    hint("，请先调用 read_file 直接收听内容后再回答")
+                ));
             } else {
-                model_prompt.push_str("[已附带本轮/引用消息中的图片、视频切片、沙箱文档、音频或QQ语音（动图与3级以内视频已自动抽帧拼图且删原视频；<=10分钟/20MB短视频有声时会同步抽取经隔离沙箱校验的音轨；<=20MB常见文档已自动经由断网隔离容器沙箱校验并提取纯文本且删原危险二进制；<=20MB/20分钟常见音频已自动通过隔离沙箱校验；QQ语音条已同步通过隔离沙箱转码为原生音频并附带QQ官方语音转文字参考，可直接用 read_file 结合转文字收听；对话结束后所有临时文件自动清理），请先调用 read_file 查看或收听内容后再回答]\n");
+                model_prompt.push_str(&format!(
+                    "[已附带本轮/引用消息中的图片、视频切片、沙箱文档、音频或QQ语音（动图与3级以内视频已自动抽帧拼图且删原视频；<=10分钟/20MB短视频有声时会同步抽取经隔离沙箱校验的音轨；<=20MB常见文档已自动经由断网隔离容器沙箱校验并提取纯文本且删原危险二进制；<=20MB/20分钟常见音频已自动通过隔离沙箱校验；QQ语音条已同步通过隔离沙箱转码为原生音频并附带QQ官方语音转文字参考{}；对话结束后所有临时文件自动清理）{}]\n",
+                    hint("，可直接用 read_file 结合转文字收听"),
+                    hint("，请先调用 read_file 查看或收听内容后再回答")
+                ));
             }
         } else {
             model_prompt.push_str("[已附带本轮/引用QQ语音条的官方语音转文字参考，请结合内容回答]\n");
         }
         for (is_quoted, item) in &attached_media {
-            model_prompt.push_str(&format_downloaded_media_entry(*is_quoted, item));
+            model_prompt.push_str(&format_downloaded_media_entry(*is_quoted, item, local_tools));
         }
     }
     let qqscope_bin = ctx.cfg.qqscope_bin();
@@ -7902,7 +7927,13 @@ async fn run_ask_core(
     };
     let owner_name = &ctx.cfg.owner_name;
     let turn_started_at = std::time::SystemTime::now();
-    if let (Some(scope), Some(guard)) = (guest_scope, media_guard.as_ref()) {
+    if !local_tools {
+        match guest_scope {
+            Some(GuestScope::Group(_)) => model_prompt.push_str("[仅限当前群，禁止跨会话或主动发消息]\n"),
+            Some(GuestScope::Private(_)) => model_prompt.push_str("[仅限当前私聊，禁止跨会话或主动发消息]\n"),
+            None => {}
+        }
+    } else if let (Some(scope), Some(guard)) = (guest_scope, media_guard.as_ref()) {
         let scope_arg = scope.as_arg();
         let dir_disp = guard.path().display();
         let img_cooldown_secs = match scope {
@@ -7945,7 +7976,7 @@ async fn run_ask_core(
             ));
         }
     }
-    if !matched_repos.is_empty() {
+    if local_tools && !matched_repos.is_empty() {
         if full_access {
             model_prompt.push_str(
                 "[本群关联本地知识库：当群里询问相关课程资料、文档、待办或项目问题时，请优先检索下列本地仓库信息后再回复：\n",
@@ -7996,7 +8027,7 @@ async fn run_ask_core(
             model_prompt.push_str("]\n");
         }
     }
-    if !full_access && !public_guest_repos.is_empty() {
+    if local_tools && !full_access && !public_guest_repos.is_empty() {
         model_prompt.push_str(
             "[已对所有访客开放的公共只读知识库（仅在对方明确询问相关课程资料、教材、试卷、攻略或站点问题时再按需检索，平时闲聊不要主动提及；未收录请如实说明）：\n",
         );
@@ -8022,7 +8053,7 @@ async fn run_ask_core(
         }
         model_prompt.push_str("]\n");
     }
-    if full_access && progress_guard.is_some() {
+    if local_tools && full_access && progress_guard.is_some() {
         model_prompt.push_str(&format!(
             "[阶段进度汇报：若本轮任务步骤较多或耗时较长，做到某个清晰节点时可运行 {progress_disp} \"<自然口语纯文本，禁止Markdown，末尾务必说明你仍在继续处理>\" 主动同步进展；发送后会自动重置 5 分钟报时。简单快速问题不需要调用]\n"
         ));
@@ -8097,9 +8128,7 @@ async fn run_ask_core(
         );
     }
     if event.is_group() && full_access {
-        model_prompt.push_str(
-            "[本轮为管理员在群共享会话中唤起：已放开完整工具权限；(1)若涉及其他群/私聊上下文或身边人近况，请主动用 qqcli history/search 与 life.py recall 获取全部相关上下文，别靠旧印象猜；(2)若本轮出现重要新事实、状态变化或约定，顺手调用 life.py remember 或更新 ~/.madoka/life/memory/ 对应 L2 文件保持跨会话连续性；(3)本会话由全群共享，严禁在群内输出密码、密钥、钱包或私聊隐私]\n",
-        );
+        append_group_admin_hint(&mut model_prompt, ctx.runner.as_ref());
     }
     if event.is_group() {
         if let Some(gid) = event.group_id {
@@ -8394,13 +8423,19 @@ async fn run_proactive_banter_turn(
     model_prompt.push_str(&format!(
         "[群聊 {group_label} | 主动冒泡串子模式（无人 @ 你，纯粹给群里添乐子）]\n"
     ));
-    if let Some(guard) = media_guard.as_ref() {
+    let reaction_hint = if ctx.runner.backend_kind().supports_local_tools()
+        && let Some(guard) = media_guard.as_ref()
+    {
         model_prompt.push_str(&format!(
             "[本轮可用当前群只读/互动工具（仅限当前群，禁止跨会话）：\n命令前缀：{} --scope group:{gid} --media-dir {}\n子命令：react <消息ID> <表情或QQ表情ID>（给选中的消息贴 🤡/🤣/❓/👍/🙏/💀 等阴阳表情回应，单轮最多2次，贴完可直接输出 [[noreply]] 或再配一句极短吐槽） | msg <消息ID> | download <消息ID>（若目标消息含表情包/图片需看清后再吐槽，可下载后用 read_file 查看）{banter_skill_hint}]\n",
             qqscope_bin.display(),
             guard.path().display()
         ));
-    }
+        " / 或用 `qqscope ... react <消息ID> <emoji>` 贴表情后补短刀或直接输出 `[[noreply]]`"
+    } else {
+        model_prompt.push_str("[仅限当前群，禁止跨会话]\n");
+        ""
+    };
     if let Some(peer_prompt) = ctx.cfg.peer_system_prompt(true, Some(gid), 0) {
         model_prompt.push_str(&format!(
             "[当前群专属系统提示词：\n{peer_prompt}\n]\n"
@@ -8455,7 +8490,7 @@ async fn run_proactive_banter_turn(
 2. **两种开串方式（越临近越优先）**：拉取往前 {} 条记录是为了帮你完整看懂上下文和梗的来龙去脉；\n\
    - **针对具体某一条消息**：严格按「越靠近末尾越优先」挑标「最优先」「高优先」的话头（除非较早且在时效内的某条有压倒性神梗，否则别挖十几条前已翻篇的旧话），在回复最开头写 `[reply:<消息ID>]` 指定引用回复；\n\
    - **针对正在聊的整个主题/氛围**：不一定非要死绑某一条，顺着当下正在发生的话题直接抛一句串时，在最开头写 `[noquote]`（或不写 `[reply:...]`），系统会直接空发一条不带引用的独立消息进群；\n\
-3. 招式自然混搭：极简暴击 / 抽象谐音梗（空耳/Emoji谐音代称） / 抽象符号直球糊脸 / 定型文 / 一本正经胡说八道 / 单发 `[sticker:ID]` / `[poke:QQ号]` / 或用 `qqscope ... react <消息ID> <emoji>` 贴表情后补短刀或直接输出 `[[noreply]]`；\n\
+3. 招式自然混搭：极简暴击 / 抽象谐音梗（空耳/Emoji谐音代称） / 抽象符号直球糊脸 / 定型文 / 一本正经胡说八道 / 单发 `[sticker:ID]` / `[poke:QQ号]`{reaction_hint}；\n\
 4. 时效硬红线：如果所选目标（或空发时的触发时刻）之后群里新消息超过 {max_stale} 条，回复会被立刻作废中止，所以别磨蹭、也别选已经标「仅背景」的旧消息；\n\
 5. 放开手脚、只避真雷区：平时群里哪怕是在安静闲聊、日常唠嗑、水群，只要不是严肃正事、认真求帮忙、情绪低落或真吵架，就**不要轻易怂着退避**——主动从话题里挑一个意想不到的切入点、反差点、细节抓手或谐音梗冷面串一句；只有遇到真正严肃的话题、求助或低气压气氛时，才只输出 `[[noreply]]` 继续安静潜水。\n",
         recent.len()
@@ -8610,9 +8645,13 @@ fn build_group_unmute_prompt(
             "[群聊 {group_label} | 刚解除禁言恢复发言]\n"
         ));
     }
-    if let Some(tool_hint) = qqscope_tool_hint {
+    let reaction_hint = if let Some(tool_hint) = qqscope_tool_hint {
         prompt.push_str(tool_hint);
-    }
+        " 或 `qqscope ... react`"
+    } else {
+        prompt.push_str("[仅限当前群，禁止跨会话]\n");
+        ""
+    };
     if let Some(pp) = peer_prompt {
         prompt.push_str(&format!("[当前群专属系统提示词：\n{pp}\n]\n"));
     }
@@ -8708,13 +8747,13 @@ fn build_group_unmute_prompt(
     }
 
     if banter_enabled {
-        prompt.push_str(
+        prompt.push_str(&format!(
             "【解禁评估任务（串子模式）】你刚从禁言里被放出来，请结合上面的禁言经过与最近群聊记录，自己决定要不要冒一句泡：\n\
 1. **顺势吐槽捂嘴**：如果气氛轻松/是在玩梗闹着玩，完全可以趁刚放出来，用串子模式的冷面反差或极简抽象短句吐槽一句（类似「唉大手，唉捂嘴，唉急了」那种味儿，结合当下语境和谁禁的你自由发挥，简短利落，千万别写长文、别播报事件详情、别带客服腔）；\n\
 2. **续上被打断的话题**：如果刚才被禁言前正好打断了一个有意思或还没聊完的话题，也可以顺手续上（或先轻飘飘吐槽一句被捂嘴再接话）；\n\
-3. **指定引用或空发**：如果想对着某条消息接话，在最开头写 `[reply:<消息ID>]`；想直接往群里空发一句独立气泡，写 `[noquote]`（或不写 `[reply:...]`）；也可搭配单发 `[sticker:ID]`、`[poke:QQ号]` 或 `qqscope ... react`；\n\
+3. **指定引用或空发**：如果想对着某条消息接话，在最开头写 `[reply:<消息ID>]`；想直接往群里空发一句独立气泡，写 `[noquote]`（或不写 `[reply:...]`）；也可搭配单发 `[sticker:ID]`、`[poke:QQ号]`{reaction_hint}；\n\
 4. **适时沉默**：如果群里早已彻底翻篇冷场、或者正在聊严肃正事/认真求助不适合突然插嘴，直接只输出 `[[noreply]]` 继续潜水。\n",
-        );
+        ));
     } else {
         prompt.push_str(
             "【解禁评估任务】你刚在群里解除禁言恢复发言，请结合上面的禁言经过与最近群聊记录，判断是否需要说话：\n\
@@ -8794,7 +8833,8 @@ async fn run_group_unmute_turn(
     } else {
         ""
     };
-    let qqscope_tool_hint = media_guard.as_ref().map(|guard| {
+    let tool_dir = media_guard.as_ref().filter(|_| ctx.runner.backend_kind().supports_local_tools());
+    let qqscope_tool_hint = tool_dir.map(|guard| {
         format!(
             "[本轮可用当前群只读/互动工具（仅限当前群，禁止跨会话）：\n命令前缀：{} --scope group:{gid} --media-dir {}\n子命令：react <消息ID> <表情或QQ表情ID> | msg <消息ID> | download <消息ID>{banter_skill_hint}]\n",
             qqscope_bin.display(),
@@ -10142,6 +10182,24 @@ mod tests {
     }
 
     #[test]
+    fn group_admin_prompts_always_protect_privacy_but_only_advertise_available_tools() {
+        use crate::runtime::RuntimeBackend::*;
+        for backend in [OpenAiApi, ClaudeApi, AgyAcp, ClaudeAcp, CodexAppServer] {
+            let mut cfg = crate::core::config::test_app_config();
+            cfg.model_backend = backend;
+            let runner = build_runtime(cfg).unwrap();
+            let mut prompt = String::new();
+            append_group_admin_hint(&mut prompt, runner.as_ref());
+            assert!(prompt.contains("本会话由全群共享"));
+            assert!(prompt.contains("严禁在群内输出密码、密钥、钱包或私聊隐私"));
+            let expected = matches!(backend, AgyAcp | ClaudeAcp | CodexAppServer);
+            for hint in ["完整工具权限", "qqcli", "life.py", "~/.madoka/"] {
+                assert_eq!(prompt.contains(hint), expected, "{backend:?}: {hint}");
+            }
+        }
+    }
+
+    #[test]
     fn formats_dual_track_and_fallback_voice_record_prompt_entries() {
         let dual = DownloadedMedia {
             path: Some(PathBuf::from("/tmp/madoka-media/turn-1-1/incoming/rec_0/voice_0.mp3")),
@@ -10151,10 +10209,15 @@ mod tests {
                 transcript: Some("测试语音转文字内容".to_string()),
             },
         };
-        let dual_line = format_downloaded_media_entry(false, &dual);
+        let dual_line = format_downloaded_media_entry(false, &dual, true);
         assert!(dual_line.contains("当前消息语音(mp3，时长约4.6秒"));
         assert!(dual_line.contains("voice_0.mp3"));
         assert!(dual_line.contains("QQ官方语音转文字参考: 测试语音转文字内容"));
+        assert!(dual_line.contains("read_file"));
+        assert_eq!(
+            format_downloaded_media_entry(true, &dual, false),
+            "- [引用语音(mp3，时长约4.6秒，已通过隔离沙箱校验)]\n  QQ官方语音转文字参考: 测试语音转文字内容\n"
+        );
 
         let text_only = DownloadedMedia {
             path: None,
@@ -10162,7 +10225,7 @@ mod tests {
                 transcript: "仅转文字兜底内容".to_string(),
             },
         };
-        let text_line = format_downloaded_media_entry(true, &text_only);
+        let text_line = format_downloaded_media_entry(true, &text_only, true);
         assert!(text_line.contains("引用语音转文字"));
         assert!(text_line.contains("仅转文字兜底内容"));
         assert!(!text_line.contains("/tmp/"));
@@ -11514,6 +11577,9 @@ mod tests {
         assert!(banter_prompt.contains("刚才聊到一半的话题"));
         assert!(banter_prompt.contains("1分钟15秒"));
         assert!(banter_prompt.contains("[[noreply]]"));
+        assert!(banter_prompt.contains("[reply:"));
+        assert!(banter_prompt.contains("禁止跨会话"));
+        assert!(!banter_prompt.contains("qqscope"));
 
         let normal_prompt = build_group_unmute_prompt(
             100001,
