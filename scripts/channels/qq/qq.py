@@ -26,6 +26,11 @@ except ImportError:
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+_QQ_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _QQ_SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _QQ_SCRIPT_DIR)
+import qq_reactions  # noqa: E402
+
 
 def _detect_real_home() -> str:
     env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
@@ -3386,45 +3391,80 @@ def cmd_cache_clear(args: argparse.Namespace) -> None:
         conn.close()
 
 
-def resolve_emoji_like_id(raw: str) -> Tuple[str, str]:
-    s = (raw or "").strip()
-    if not s:
-        raise ValueError("表情参数不能为空")
-    if s.isascii() and s.isdigit():
-        val = int(s)
-        if val < 1 or val > 0x10FFFF:
-            raise ValueError(f"无效的表情 ID: {raw}")
-        ch = chr(val) if val >= 0x2000 else ""
-        label = f"{ch}({val})" if (ch and ch.isprintable()) else f"#{val}"
-        return str(val), label
-    cleaned = s.replace("\ufe0f", "").replace("\ufe0e", "").strip()
-    if len(cleaned) == 1 and ord(cleaned) > 127:
-        cp = ord(cleaned)
-        return str(cp), f"{cleaned}({cp})"
-    raise ValueError(
-        f"不支持的表情参数 {raw!r}：请传入单个 Unicode emoji（如 ㊗️ 👍 ✨）或 QQ 表情数字 ID（如 76 赞、66 爱心、424 续火）"
-    )
+def resolve_emoji_like_id(raw: str, *, allow_raw_numeric: bool = False) -> Tuple[str, str]:
+    resolved = qq_reactions.resolve_reaction(raw, allow_raw_numeric=allow_raw_numeric)
+    return resolved.emoji_id, resolved.label
 
 
 def cmd_react(args: argparse.Namespace) -> None:
-    emoji_id, label = resolve_emoji_like_id(args.emoji)
+    if getattr(args, "list", False):
+        print(
+            qq_reactions.format_reaction_catalog(
+                pack=getattr(args, "pack", "all") or "all",
+                query=getattr(args, "query", None),
+                as_json=bool(args.json),
+            )
+        )
+        return
+
+    if args.message_id is None or not args.emoji:
+        raise ValueError(
+            "请提供 <message_id> 和 <emoji>（或加 --list 查看全部可贴表情对照表）"
+        )
+
     is_set = not args.unset
+    resolved = qq_reactions.resolve_reaction(args.emoji, allow_raw_numeric=args.unset)
     res = call_onebot(
         "/set_msg_emoji_like",
         {
             "message_id": args.message_id,
-            "emoji_id": emoji_id,
+            "emoji_id": resolved.emoji_id,
             "set": is_set,
         },
     )
+    ok = isinstance(res, dict) and res.get("status") == "ok" and res.get("retcode") in (0, None)
+    if not ok:
+        err_msg = ""
+        if isinstance(res, dict):
+            err_msg = str(res.get("wording") or res.get("message") or res.get("retcode") or res)
+        else:
+            err_msg = str(res)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "message_id": args.message_id,
+                        "emoji_id": resolved.emoji_id,
+                        "label": resolved.label,
+                        "name": resolved.name,
+                        "pack": resolved.pack,
+                        "note": resolved.note,
+                        "fallback_from": resolved.fallback_from,
+                        "fallback_note": resolved.fallback_note,
+                        "set": is_set,
+                        "error": err_msg,
+                        "response": res,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            sys.exit(1)
+        raise OneBotApiError(f"贴表情失败（消息 #{args.message_id}, {resolved.label}）：{err_msg}")
+
     if args.json:
         print(
             json.dumps(
                 {
                     "ok": True,
                     "message_id": args.message_id,
-                    "emoji_id": emoji_id,
-                    "label": label,
+                    "emoji_id": resolved.emoji_id,
+                    "label": resolved.label,
+                    "name": resolved.name,
+                    "pack": resolved.pack,
+                    "note": resolved.note,
+                    "fallback_from": resolved.fallback_from,
+                    "fallback_note": resolved.fallback_note,
                     "set": is_set,
                     "response": res,
                 },
@@ -3432,10 +3472,14 @@ def cmd_react(args: argparse.Namespace) -> None:
             )
         )
         return
+    fb_suffix = ""
+    if resolved.fallback_from:
+        reason = f"：{resolved.fallback_note}" if resolved.fallback_note else ""
+        fb_suffix = f"（由 {resolved.fallback_from} 自动降挡{reason}）"
     if is_set:
-        print(f"已给消息 #{args.message_id} 贴上表情 {label}")
+        print(f"已给消息 #{args.message_id} 贴上表情 {resolved.label}{fb_suffix}")
     else:
-        print(f"已取消消息 #{args.message_id} 的表情 {label}")
+        print(f"已取消消息 #{args.message_id} 的表情 {resolved.label}{fb_suffix}")
 
 
 def cmd_send_group(args: argparse.Namespace) -> None:
@@ -3932,10 +3976,22 @@ def build_parser() -> argparse.ArgumentParser:
     pcc_target.add_argument("--user", type=int)
     pcc.set_defaults(func=cmd_cache_clear)
 
-    preact = sub.add_parser("react", help="Add or remove an emoji reaction on a group message")
-    preact.add_argument("message_id", type=int)
-    preact.add_argument("emoji", help="Single Unicode emoji (e.g. ㊗️ 👍 ✨) or numeric QQ face ID (e.g. 76)")
+    preact = sub.add_parser("react", help="Add/remove a group message reaction, or list supported reactions")
+    preact.add_argument("message_id", nargs="?", type=int, help="Target group message ID (omit when using --list)")
+    preact.add_argument(
+        "emoji",
+        nargs="?",
+        help="Verified Unicode emoji, QQ face ID, or Chinese face name (e.g. 👍 / 387 / 太好笑 / 🤣)",
+    )
     preact.add_argument("--unset", action="store_true", help="Remove the reaction instead of adding it")
+    preact.add_argument("--list", action="store_true", help="Show annotated catalog of supported QQ faces, Unicode emojis, and auto-fallbacks")
+    preact.add_argument("-q", "--query", help="Filter --list results by keyword, ID, name, or emoji")
+    preact.add_argument(
+        "--pack",
+        choices=list(qq_reactions.VALID_PACK_FILTERS),
+        default="all",
+        help="Filter --list by pack (default: all)",
+    )
     preact.add_argument("--json", action="store_true")
     preact.set_defaults(func=cmd_react)
 

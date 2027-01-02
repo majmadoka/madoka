@@ -1518,16 +1518,36 @@ def _save_react_turn_count(media_dir: str, count: int) -> None:
 def handle_react(
     scope_type: str, scope_id: int, scope_str: str, media_dir: str, argv: Sequence[str]
 ) -> int:
+    p = argparse.ArgumentParser(prog="qqscope react", add_help=True)
+    p.add_argument("message_id", nargs="?", type=int)
+    p.add_argument("emoji", nargs="?")
+    p.add_argument("--unset", action="store_true")
+    p.add_argument("--list", action="store_true")
+    p.add_argument("-q", "--query")
+    p.add_argument("--pack", default="all")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    if args.list:
+        cli_args: List[str] = ["react", "--list", "--pack", args.pack]
+        if args.query:
+            cli_args.extend(["--query", args.query])
+        if args.json:
+            cli_args.append("--json")
+        proc = _run_qqcli(cli_args)
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        return proc.returncode
+
     if scope_type != "group":
         sys.stderr.write("仅群聊支持给消息贴表情回应\n")
         return 2
 
-    p = argparse.ArgumentParser(prog="qqscope react", add_help=True)
-    p.add_argument("message_id", type=int)
-    p.add_argument("emoji")
-    p.add_argument("--unset", action="store_true")
-    p.add_argument("--json", action="store_true")
-    args = p.parse_args(argv)
+    if args.message_id is None or not args.emoji:
+        sys.stderr.write("参数错误: 请提供 <message_id> 和 <emoji>（或加 --list 查看可用表情对照表）\n")
+        return 2
 
     used = _load_react_turn_count(media_dir)
     if used >= MAX_REACTIONS_PER_TURN:
@@ -1538,7 +1558,7 @@ def handle_react(
     if data is None:
         return code
 
-    cli_args: List[str] = ["react"]
+    cli_args = ["react"]
     if args.unset:
         cli_args.append("--unset")
     if args.json:
@@ -1993,6 +2013,17 @@ def run_self_test() -> int:
         )
         assert proc_react_cap.returncode != 0
         assert "上限" in proc_react_cap.stderr
+
+        # Read-only --list works even when turn cap is reached and does not require message_id
+        proc_react_list = subprocess.run(
+            [sys.executable, __file__, "--scope", "group:100001", "--media-dir", react_dir, "react", "--list", "-q", "太好笑"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_react_list.returncode == 0, proc_react_list.stderr
+        assert "387" in proc_react_list.stdout
+        assert "太好笑" in proc_react_list.stdout
     finally:
         state_p = os.path.join(react_dir, ".react_turn_state.json")
         if os.path.exists(state_p):

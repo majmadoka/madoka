@@ -1,4 +1,7 @@
+from contextlib import redirect_stdout
 import datetime as dt
+import io
+import json
 import os
 import sys
 import tempfile
@@ -311,13 +314,47 @@ class TestQQCli(unittest.TestCase):
         self.assertIn("第二条精华 ↵ 换行测试[图片]", line)
 
     def test_resolve_emoji_like_id_and_cmd_react(self):
-        self.assertEqual(qq.resolve_emoji_like_id("76"), ("76", "#76"))
+        # Verified QQ system / super / hidden faces by ID and Chinese name/alias
+        self.assertEqual(qq.resolve_emoji_like_id("76"), ("76", "赞(#76)"))
+        self.assertEqual(qq.resolve_emoji_like_id("387"), ("387", "太好笑(#387)"))
+        self.assertEqual(qq.resolve_emoji_like_id("太好笑"), ("387", "太好笑(#387)"))
+        self.assertEqual(qq.resolve_emoji_like_id("/不是吧"), ("476", "不是吧(#476)"))
+        self.assertEqual(qq.resolve_emoji_like_id("打call"), ("311", "打call(#311)"))
+        self.assertEqual(qq.resolve_emoji_like_id("续火"), ("424", "续标识(#424)"))
+        self.assertEqual(qq.resolve_emoji_like_id("+1"), ("449", "+1(#449)"))
+        self.assertEqual(qq.resolve_emoji_like_id("转圈圈"), ("538", "转圈圈(#538)"))
+        self.assertEqual(qq.resolve_emoji_like_id("0"), ("0", "惊讶(#0)"))
+        self.assertEqual(qq.resolve_emoji_like_id("微笑"), ("14", "微笑(#14)"))
+        self.assertEqual(qq.resolve_emoji_like_id("超级微笑"), ("452", "微笑(#452)"))
+
+        # Verified Unicode emojis
         self.assertEqual(qq.resolve_emoji_like_id("㊗️"), ("12951", "㊗(12951)"))
         self.assertEqual(qq.resolve_emoji_like_id("👍"), ("128077", "👍(128077)"))
         self.assertEqual(qq.resolve_emoji_like_id("12951"), ("12951", "㊗(12951)"))
-        for bad in ("", "0", "-5", "abc", "👍🏻", "👍👍"):
+        self.assertEqual(qq.resolve_emoji_like_id("✨"), ("10024", "✨(10024)"))
+
+        # Semantic synonym downgrades for modern / QQ-unrenderable emojis
+        r_rofl = qq.qq_reactions.resolve_reaction("🤣")
+        self.assertEqual(r_rofl.emoji_id, "387")
+        self.assertEqual(r_rofl.fallback_from, "🤣")
+        self.assertEqual(qq.resolve_emoji_like_id("129315"), ("387", "太好笑(#387)"))
+        self.assertEqual(qq.resolve_emoji_like_id("❤️"), ("66", "爱心(#66)"))
+        self.assertEqual(qq.resolve_emoji_like_id("10084"), ("66", "爱心(#66)"))
+        self.assertEqual(qq.resolve_emoji_like_id("🫶"), ("319", "比心(#319)"))
+        self.assertEqual(qq.resolve_emoji_like_id("🤯"), ("357", "裂开(#357)"))
+        self.assertEqual(qq.resolve_emoji_like_id("🫡"), ("282", "敬礼(#282)"))
+        self.assertEqual(qq.resolve_emoji_like_id("🤝"), ("78", "握手(#78)"))
+        self.assertEqual(qq.resolve_emoji_like_id("💀"), ("37", "骷髅(#37)"))
+        self.assertEqual(qq.resolve_emoji_like_id("🤷‍♂️"), ("174", "无奈(#174)"))
+        self.assertEqual(qq.resolve_emoji_like_id("🥂"), ("127867", "🍻(127867)"))
+
+        # Unsupported emojis without a true synonym and malformed inputs must be rejected
+        for bad in ("", "-5", "abc", "👍🏻", "👍👍", "🤡", "129313", "🪵", "🥑", "999999"):
             with self.assertRaises(ValueError):
                 qq.resolve_emoji_like_id(bad)
+
+        # Raw numeric fallback is allowed only for --unset cleanup
+        self.assertEqual(qq.resolve_emoji_like_id("129313", allow_raw_numeric=True), ("129313", "🤡(129313)"))
 
         calls = []
 
@@ -326,19 +363,46 @@ class TestQQCli(unittest.TestCase):
             return {"status": "ok", "retcode": 0, "data": None}
 
         parser = qq.build_parser()
-        args_add = parser.parse_args(["react", "-100000030", "㊗️"])
-        args_del = parser.parse_args(["react", "--unset", "-100000030", "76"])
+        args_add = parser.parse_args(["react", "--", "-100000030", "㊗️"])
+        args_fb = parser.parse_args(["react", "--", "-100000030", "🤣"])
+        args_del = parser.parse_args(["react", "--unset", "--", "-100000030", "76"])
         with patch.object(qq, "call_onebot", side_effect=fake_onebot):
             qq.cmd_react(args_add)
+            qq.cmd_react(args_fb)
             qq.cmd_react(args_del)
 
         self.assertEqual(
             calls,
             [
                 ("/set_msg_emoji_like", {"message_id": -100000030, "emoji_id": "12951", "set": True}),
+                ("/set_msg_emoji_like", {"message_id": -100000030, "emoji_id": "387", "set": True}),
                 ("/set_msg_emoji_like", {"message_id": -100000030, "emoji_id": "76", "set": False}),
             ],
         )
+
+        # Non-ok OneBot response must raise OneBotApiError instead of claiming success
+        def fake_fail(endpoint, payload):
+            return {"status": "failed", "retcode": 100, "wording": "not supported on private messages"}
+
+        with patch.object(qq, "call_onebot", side_effect=fake_fail):
+            with self.assertRaises(qq.OneBotApiError):
+                qq.cmd_react(args_add)
+
+        # --list catalog output (filtered text & json)
+        buf = io.StringIO()
+        args_list = parser.parse_args(["react", "--list", "-q", "太好笑"])
+        with redirect_stdout(buf):
+            qq.cmd_react(args_list)
+        self.assertIn("387", buf.getvalue())
+        self.assertIn("滚动笑哭", buf.getvalue())
+
+        buf_json = io.StringIO()
+        args_list_json = parser.parse_args(["react", "--list", "--pack", "fallback", "--json"])
+        with redirect_stdout(buf_json):
+            qq.cmd_react(args_list_json)
+        parsed = json.loads(buf_json.getvalue())
+        self.assertGreaterEqual(parsed["counts"]["fallbacks"], 40)
+        self.assertTrue(any(x["source"] == "🤣" and x["target_id"] == "387" for x in parsed["fallbacks"]))
 
     def test_collect_downloadable_segments_respects_depth_3_and_inline_nodes(self):
         # Level 1 -> Level 2 (inline node) -> Level 3 -> Level 4 (must be skipped at max_depth=3)
